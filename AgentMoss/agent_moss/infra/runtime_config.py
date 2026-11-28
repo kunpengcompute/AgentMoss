@@ -16,6 +16,7 @@ import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from pathlib import Path
 
 from .rules_mode import get_rules_mode, is_runtime_config_disabled
@@ -88,6 +89,7 @@ def _fnv1a_32(text: str) -> str:
     return f"{h:08x}"
 
 
+@lru_cache(maxsize=512)
 def _generate_pattern_id(pattern: str) -> str:
     """从正则 pattern 生成唯一规则 id（cmd_<slug>_<hash8>）。
 
