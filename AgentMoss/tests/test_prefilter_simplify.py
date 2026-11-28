@@ -39,6 +39,20 @@ def test_order_and_full_consumed_gap_are_preserved():
     assert not _accepts(result, "https:// 中文 curl")
 
 
+def test_first_group_reference_can_span_newlines_or_be_empty():
+    pattern = r"(.?\n?)=\1!"
+    result = simplify_rule(RuleSpec(pattern, 0))
+    for text in ("=!", "中\n=中\n!"):
+        assert re.fullmatch(pattern, text)
+        assert _accepts(result, text)
+    assert not _accepts(result, "unrelated")
+
+
+@pytest.mark.parametrize("pattern", [r"(a)[\1]", r"(a)\123", "()" * 10 + r"\10"])
+def test_other_numeric_escapes_stay_on_python(pattern):
+    assert simplify_rule(RuleSpec(pattern, 0)).expression is None
+
+
 def test_nullable_alternative_uses_python_without_second_expression():
     result = simplify_rule(RuleSpec(r"(?:a|)", 0))
     assert result.expression is None

@@ -193,14 +193,15 @@ def test_empty_coverage_package_uses_immediate_python_path(tmp_path, monkeypatch
         stop_managers()
 
 
-def test_complex_sdk_extension_is_exported_and_still_matches_python(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pattern,category", [(r"xy(z)\1", "prefilter"), (r"x(y)(z)\2", "python")])
+def test_complex_sdk_extension_is_exported_and_still_matches_python(tmp_path, monkeypatch, pattern, category):
     library = _library()
     from agent_moss.agents.base import AgentExtensions
     from agent_moss.profiles.base import CommandPattern
     from agent_moss.engine.prefilter_contract import RuleSpec
     from agent_moss.engine.prefilter_reload import get_manager, stop_managers
 
-    custom = CommandPattern(pattern=r"xy(z)\1", risk_level="high",
+    custom = CommandPattern(pattern=pattern, risk_level="high",
                             risk_type="script_execution", reason="test extension")
     scanner = CommandPatternScanner(LinuxProfile(), agent_ext=AgentExtensions(
         agent_id="test", extra_command_patterns=[custom]))
@@ -209,10 +210,12 @@ def test_complex_sdk_extension_is_exported_and_still_matches_python(tmp_path, mo
     rules = tuple(RuleSpec(item["pattern"], item["regex"].flags) for item in active)
     entry = tmp_path / "prefilter.hsdb"
     report = build_package(rules, entry, library_path=library, backend="hyperscan")
-    assert report["rules"][-1]["category"] == "python"
+    assert report["rules"][-1]["category"] == category
     monkeypatch.setenv("AGENT_MOSS_ACCEL", "0")
     baseline = scanner.scan("xyzz")
     assert custom.pattern in baseline.matched_patterns
+    mismatch = scanner.scan("xyzq")
+    assert custom.pattern not in mismatch.matched_patterns
     monkeypatch.setenv("AGENT_MOSS_ACCEL", "1")
     monkeypatch.setenv("AGENT_MOSS_ACCEL_DB", str(entry))
     monkeypatch.setenv("AGENT_MOSS_ACCEL_LIB", library)
@@ -225,5 +228,6 @@ def test_complex_sdk_extension_is_exported_and_still_matches_python(tmp_path, mo
             time.sleep(.01)
         assert manager.status()["active_package"] is not None
         assert scanner.scan("xyzz") == baseline
+        assert scanner.scan("xyzq") == mismatch
     finally:
         stop_managers()
