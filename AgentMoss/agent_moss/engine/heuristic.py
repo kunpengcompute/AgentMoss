@@ -1309,6 +1309,8 @@ _RM_ASSIGN_RE = re.compile(
 _RM_VAR_RE = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 )
+# shlex 只会移除引号和转义符，命令词结尾的 m 后必有词边界。
+_RM_COMMAND_HINT_RE = re.compile(r"""r['"\\]*m\b""", re.IGNORECASE)
 _RM_SEGMENT_SEPARATORS = {"&&", "||", "|", ";", "&"}
 _RM_COMMAND_PREFIXES = {"sudo", "env", "command", "builtin", "exec", "nohup", "time"}
 _RM_SENSITIVE_FIRST = {"etc", "usr", "boot", "root", "opt", "srv", "sys", "proc", "home"}
@@ -1353,6 +1355,8 @@ def _check_rm_resolved_targets(text: str) -> HeuristicResult | None:
     避免把普通业务目录误判。解析目标为根目录、根下隐藏路径或关键系统目录时
     直接返回 critical，保证无 LLM 时也不会 fail-open。
     """
+    if not _RM_COMMAND_HINT_RE.search(text):
+        return None
     env: dict[str, str] = {}
     for segment in _split_command_segments(text):
         segment = segment.strip()
@@ -1371,6 +1375,9 @@ def _check_rm_resolved_targets(text: str) -> HeuristicResult | None:
             env[name] = _rm_expand_vars(value, env)
             segment = segment[m.end():]
 
+        # 其他段仍须收集赋值，后面的 rm 可能引用这些变量。
+        if not _RM_COMMAND_HINT_RE.search(segment):
+            continue
         try:
             parts = shlex.split(segment, posix=True)
         except ValueError:
