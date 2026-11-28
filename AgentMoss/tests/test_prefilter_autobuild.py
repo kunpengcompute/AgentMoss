@@ -66,7 +66,7 @@ def exclusive_when_idle(entry):
 
 def test_debounce_no_rebuild_and_all_python_input(tmp_path, library):
     clock = [0.0]
-    source = Source(r'(abc)\1')
+    source = Source(r'(a)(bc)\2')
     task = builder(tmp_path / 'pkg', library, source, clock)
     assert check(task) is None and not task.entry.exists()
     clock[0] = .99
