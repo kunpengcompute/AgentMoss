@@ -1,4 +1,8 @@
 {
-  "agents": [],
-  "scenarios": ["bank"]
+  "agents": [
+    "clawpartner"
+  ],
+  "scenarios": [
+    "bank"
+  ]
 }
