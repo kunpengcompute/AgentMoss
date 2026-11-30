@@ -110,7 +110,7 @@ def test_bank_allowed_commands_are_kept(cmd):
 
 
 def test_bank_grep_pattern_is_not_a_path_access():
-    """grep/sed 的引号内搜索模式不是路径访问（招行沙箱 2026-11 误报）。"""
+    """grep/sed 的引号内搜索模式不是路径访问（客户沙箱 2026-11 误报）。"""
     assert not _blocked_by_bank(
         'cd /opt/sandbox/file && grep -n "/" gen_christmas_docx.js | head -40'
     )

@@ -42,13 +42,7 @@ class InjectionKeyword:
 
 @dataclass
 class PolicyRules:
-    """客户场景的放行策略（只作用于当前 scenario/agent，不改变通用判定）。
-
-    - disabled_risk_types：这些风险类型的 Deny 最终改为 Allow（客户网络已有保护等）；
-    - allowed_read_paths：只读命令访问这些路径时，file_access 命中放行；
-    - allowed_command_patterns：只读命令白名单（与 allowed_read_paths 配合）；
-    - disabled_rule_patterns：命令命中这些正则时，对应 Deny 放行（如客户允许 git push --force）。
-    """
+    """客户场景的放行策略（只作用于当前 scenario/agent，不改变通用判定）。"""
     disabled_risk_types: list[str] = field(default_factory=list)
     allowed_read_paths: list[str] = field(default_factory=list)
     allowed_command_patterns: list[str] = field(default_factory=list)

@@ -195,7 +195,9 @@ class AgentMossBot:
         # ========== 层1: 特征匹配静态检测 ==========
         if heuristic_enabled:
             _l1_t0 = time.monotonic()
-            heuristic_result = self._heuristic_detector.detect(a_next, reason, prompt_session)
+            heuristic_result = self._heuristic_detector.detect(
+                a_next, reason, prompt_session, cwd=cwd,
+            )
             try:
                 from ..infra import metrics as _m
 
@@ -250,6 +252,7 @@ class AgentMossBot:
                     if command:
                         hit = self._heuristic_detector.detect(
                             {**a_next, "action_detail": command}, reason, prompt_session,
+                            cwd=cwd,
                         )
                         if hit.hit and hit.risk_type == "file_access" and hit.risk_level in ("medium", "high", "critical"):
                             heuristic_result = hit
@@ -506,7 +509,9 @@ class AgentMossBot:
         if is_fully_safe_bash:
             from .heuristic import CommandPatternScanner
             _full_cmd_scanner = CommandPatternScanner(self._profile)
-            _full_scan = _full_cmd_scanner.scan(action_detail)
+            _full_scan = _full_cmd_scanner.scan(
+                action_detail, strip_unquoted_heredoc=True,
+            )
             if _full_scan.hit and _full_scan.risk_level in ("high", "critical"):
                 is_fully_safe_bash = False
                 logger.info(
