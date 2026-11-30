@@ -19,7 +19,7 @@ boostkit 默认内容：
 }
 ```
 
-## 客户侧 Agent 本体团队配置
+## 客户 Agent 本体团队配置
 
 ```json
 {
