@@ -66,10 +66,19 @@ def test_command_substitution_pure_data_is_collapsed():
     assert "$(<<inlinelit>>)" in stripped
 
 
-@pytest.mark.parametrize("flag", ["-c ", "-C\t"])
+@pytest.mark.parametrize("flag", ["-c ", "-C\t", "-c", "-C"])
 def test_python_pure_print_uses_pylit(flag):
     stripped = _strip_inline_script_literals(f'''python3 {flag}"print('rm -rf /')"''')
     assert "<<pylit>>" in stripped
+
+
+@pytest.mark.parametrize("command", [
+    r'''node -e"const s='rm -rf /'; console.log(s)"''',
+    r'''echo $(node -e"console.log('rm -rf /')")''',
+])
+def test_no_space_inline_flag_still_strips(command):
+    stripped = _strip_inline_script_literals(command)
+    assert PLACEHOLDER in stripped
 
 
 def test_pure_data_predicate():
