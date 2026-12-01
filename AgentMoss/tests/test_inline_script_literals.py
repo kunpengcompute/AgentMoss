@@ -66,8 +66,9 @@ def test_command_substitution_pure_data_is_collapsed():
     assert "$(<<inlinelit>>)" in stripped
 
 
-def test_python_pure_print_uses_pylit():
-    stripped = _strip_inline_script_literals('''python3 -c "print('rm -rf /')"''')
+@pytest.mark.parametrize("flag", ["-c ", "-C\t"])
+def test_python_pure_print_uses_pylit(flag):
+    stripped = _strip_inline_script_literals(f'''python3 {flag}"print('rm -rf /')"''')
     assert "<<pylit>>" in stripped
 
 

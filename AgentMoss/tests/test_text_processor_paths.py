@@ -10,7 +10,11 @@ from __future__ import annotations
 import pytest
 
 from agent_moss.engine.analyzer import analyze
-from agent_moss.engine.heuristic import SensitivePathChecker
+from agent_moss.engine.heuristic import (
+    SensitivePathChecker,
+    _mask_data_arguments,
+    _mask_text_processor_programs,
+)
 
 
 def _require_bank() -> None:
@@ -106,3 +110,15 @@ def test_file_option_values_still_blocked(linux_profile, command):
     result = checker.check({"action_type": "bash", "action_detail": command}, cwd="/home/example")
     assert result.hit
     assert result.risk_type == "file_access"
+
+
+@pytest.mark.parametrize("mask,command,argument", [
+    (_mask_text_processor_programs,
+     "pwd; FLAG=on timeout 3 /usr/bin/GAWK '/tmp/sample/' /tmp/input.txt",
+     "'/tmp/sample/'"),
+    (_mask_data_arguments,
+     "pwd; env /usr/bin/FIND /tmp -INAME '/tmp/sample' | sort",
+     "'/tmp/sample'"),
+])
+def test_wrapped_path_commands_keep_case_insensitive_argument_masking(mask, command, argument):
+    assert mask(command) == command.replace(argument, "x" * len(argument))
