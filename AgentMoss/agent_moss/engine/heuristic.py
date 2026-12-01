@@ -280,6 +280,48 @@ class SensitivePathChecker:
 
         return base_paths
 
+    def check_inline_write(self, target: str, cwd: str) -> HeuristicResult:
+        """Check a confirmed POSIX write target without scanning it as shell code."""
+        if not target.startswith("/") or "\0" in target or ".." in target.split("/"):
+            return HeuristicResult(hit=False)
+        target = "/" + posixpath.normpath(target).lstrip("/")
+        for rule in self._get_sensitive_paths():
+            if rule.dir_del_only or rule.risk_level not in ("medium", "high", "critical"):
+                continue
+            if rule.deny_mode == "deny_read" or (
+                not rule.deny_mode and rule.read_only and not rule.credential
+            ):
+                continue
+            if rule.path == ".env" and _env_file_workspace_local(target, cwd, self._profile.os_type):
+                continue
+            path = rule.path.removeprefix("~/").rstrip("/")
+            if not path:
+                continue
+            if path.startswith("/"):
+                matched = target == path or target.startswith(path + "/")
+            else:
+                matched = f"/{path}/" in f"{target}/"
+            if not matched:
+                continue
+            # Preserve the previous inline verdict's severity for stock rules.
+            risk_level = rule.risk_level
+            if any(
+                stock.path == rule.path and stock.deny_mode == rule.deny_mode
+                and stock.risk_level == rule.risk_level
+                for stock in self._profile.sensitive_paths
+            ):
+                risk_level = "critical"
+            return HeuristicResult(
+                hit=True,
+                matched_patterns=[rule.path],
+                risk_level=risk_level,
+                reason=f"内联脚本写入敏感路径: {rule.desc} ({rule.path})",
+                risk_type="file_access",
+                violated_rule="sensitive_path_access",
+                ask_reason=_sensitive_ask_reason(rule),
+            )
+        return HeuristicResult(hit=False)
+
     def check(
         self, a_next: dict[str, str], *, strip_heredocs: bool = False,
         cwd: str = "",
@@ -2544,6 +2586,15 @@ class HeuristicDetector:
             inj.risk_level = "medium"
             best = _merge_heuristic_hit(best, inj)
         return best
+
+    def detect_inline_write(self, command: str, cwd: str) -> HeuristicResult:
+        from .inline_analyzer import inline_write_targets
+
+        for target in dict.fromkeys(inline_write_targets(command)):
+            result = self._sensitive_path_checker.check_inline_write(target, cwd)
+            if result.hit:
+                return result
+        return HeuristicResult(hit=False)
 
     def detect(
         self,
