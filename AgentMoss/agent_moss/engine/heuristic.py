@@ -1281,13 +1281,13 @@ _PY_BIGNUM_RE = re.compile(r"\d{6,}")
 #: 内联解释器 -c 参数（含外层引号，非贪婪取到同引号；含转义引号/反斜杠的复杂代码不剥）
 # 外层引号分支：双引号内可含单引号（print('x')），单引号内可含双引号
 _PY_INLINE_C_RE = re.compile(
-    r"(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s+(?:\"([^\"]*)\"|'([^']*)')",
+    r"(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s*(?:\"([^\"]*)\"|'([^']*)')",
     re.IGNORECASE,
 )
 #: 命令替换包裹的 python -c（$(python3 -c '...')）——M21：纯输出时整个 $() 降级为
 #: $(<<pylit>>)，否则 A51 命令替换执行器列表（含 python3）恒命中良性 print 形态
 _PY_CMD_SUBST_C_RE = re.compile(
-    r"\$\(\s*(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s+(?:\"([^\"]*)\"|'([^']*)')\s*\)",
+    r"\$\(\s*(python(?:3(?:\.\d+)?)?|perl5?|ruby|node|php|lua)\s+(?:-[a-zA-Z]+\s+)*-c\s*(?:\"([^\"]*)\"|'([^']*)')\s*\)",
     re.IGNORECASE,
 )
 
@@ -1327,7 +1327,7 @@ _SCRIPT_INLINE_REQUIRE_IMPORT_RE = re.compile(
 #: 内联解释器 -e/-r 代码参数（node -e / perl -e / php -r / lua -e / ruby -e）
 _SCRIPT_INLINE_E_RE = re.compile(
     r"(?<![\w.-])(?P<lang>node|perl5?|ruby|jruby|mruby|php|lua)\s+"
-    r"(?:-[A-Za-z]+\s+)*?-(?P<flag>[er])\s+"
+    r"(?:-[A-Za-z]+\s+)*?-(?P<flag>[er])\s*"
     r"(?:\"(?P<dbl>(?:[^\"\\]|\\.)*)\"|'(?P<single>(?:[^'\\]|\\.)*)')",
     re.IGNORECASE,
 )
@@ -1335,11 +1335,11 @@ _SCRIPT_INLINE_E_RE = re.compile(
 #: $(<<inlinelit>>)，避免命令替换执行器规则恒命中良性输出脚本。
 _SCRIPT_INLINE_E_SUBST_RE = re.compile(
     r"\$\(\s*(?:node|perl5?|ruby|jruby|mruby|php|lua)\s+"
-    r"(?:-[A-Za-z]+\s+)*?-[er]\s+"
+    r"(?:-[A-Za-z]+\s+)*?-[er]\s*"
     r"(?:\"(?P<dbl>(?:[^\"\\]|\\.)*)\"|'(?P<single>(?:[^'\\]|\\.)*)')\s*\)",
     re.IGNORECASE,
 )
-_INLINE_LITERAL_FLAG_RE = re.compile(r"-[cer]\s", re.IGNORECASE)
+_INLINE_LITERAL_FLAG_RE = re.compile(r"-[cer](?=\s|[\"']|\$)", re.IGNORECASE)
 
 
 def _is_pure_print_code(code: str) -> bool:
