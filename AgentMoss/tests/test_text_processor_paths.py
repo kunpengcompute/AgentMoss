@@ -13,6 +13,13 @@ from agent_moss.engine.analyzer import analyze
 from agent_moss.engine.heuristic import SensitivePathChecker
 
 
+def _require_bank() -> None:
+    from agent_moss.scenarios import get_scenario_extensions
+
+    if get_scenario_extensions("bank") is None:
+        pytest.skip("当前投影未包含 bank 场景规则")
+
+
 def _decision(config, profile, command: str, *, scenario_id: str = "", cwd: str = ""):
     return analyze(
         session_id="text-processor-path",
@@ -56,6 +63,7 @@ def test_generic_real_file_operands_still_blocked(default_config, linux_profile,
     r"sed -n 's#/etc/passwd#x#p' /home/sandbox/a.txt",
 ])
 def test_bank_pattern_arguments_are_data(default_config, linux_profile, command):
+    _require_bank()
     result = _decision(default_config, linux_profile, command, scenario_id="bank")
     assert result["decision"] == "Allow", result.get("reason")
 
@@ -68,6 +76,7 @@ def test_bank_pattern_arguments_are_data(default_config, linux_profile, command)
     "grep -f /etc/shadow /home/sandbox/a.txt",
 ])
 def test_bank_real_file_operands_still_blocked(default_config, linux_profile, command):
+    _require_bank()
     result = _decision(default_config, linux_profile, command, scenario_id="bank")
     assert result["decision"] == "Deny", result.get("reason")
     assert result["risk_type"] == "file_access"
