@@ -3,6 +3,8 @@
     "clawpartner"
   ],
   "scenarios": [
-    "bank"
+    "bank",
+    "cloud",
+    "endpoint"
   ]
 }
