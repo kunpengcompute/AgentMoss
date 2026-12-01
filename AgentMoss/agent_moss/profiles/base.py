@@ -23,6 +23,8 @@ class CommandPattern:
     risk_level: str      # low / medium / high / critical
     risk_type: str       # file_access / script_execution / data_exfiltration / ...
     reason: str          # 命中时的描述
+    #: 仅对真实 shell 命令生效（场景路径白名单等）；结构化工具不跑该规则。
+    shell_only: bool = False
     #: 条目的**原始平台归属**（"linux" / "windows" / "macos"；空视为 linux）。
     #: 注意与"加载它的 Profile"不同：MacOSProfile 继承 Linux 规则，加载到的
     #: Linux 条目 os 仍是 "linux" —— 生成 runtime 种子时据此去重/标记，
