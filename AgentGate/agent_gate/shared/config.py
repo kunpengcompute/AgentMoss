@@ -20,6 +20,14 @@ DEFAULT_CONFIG_PATHS = [
 ]
 
 
+def moss_max_body_bytes() -> int:
+    """Gate's outbound limit uses the same settings as the downstream Moss limit."""
+    try:
+        return int(os.getenv("AGENT_MOSS_MAX_BODY_BYTES", "").strip())
+    except ValueError:
+        return 16 * 1024 * 1024
+
+
 class Config:
     """AgentGate configuration with YAML loading + env var override."""
 

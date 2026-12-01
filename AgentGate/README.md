@@ -108,7 +108,8 @@ SDK 从 `AGENT_GATE_AUTH_TOKEN` 读取令牌，也可通过 `GateClient(api_toke
 | `--mode socket --socket /path/to/agentgate.sock` | 通过 Unix socket 提供服务，将路径换为网关账户可写的位置 |
 | `--db-path`、`AGENT_GATE_STORAGE_DB_PATH` | 指定 SQLite 文件路径。默认路径为 `${XDG_DATA_HOME:-$HOME/.local/share}/agent_gate/agent_gate.db` |
 | `AGENT_GATE_CORS_ORIGINS`、`AGENT_GATE_ORIGIN_CHECK` | 配置浏览器跨域来源、来源校验 |
-| `AGENT_GATE_RATE_LIMIT_QPS`、`AGENT_GATE_POOL_BIZ`、`AGENT_GATE_MAX_BODY_BYTES` | 调整请求速率、业务并发数、请求体字节数上限 |
+| `AGENT_GATE_RATE_LIMIT_QPS`、`AGENT_GATE_POOL_BIZ`、`AGENT_GATE_MAX_BODY_BYTES` | 调整请求速率、业务并发数、Gate 入站请求体字节数上限 |
+| `AGENT_MOSS_MAX_BODY_BYTES` | Gate 转发分析请求的字节上限，默认 16 MiB。`0` 或负数关闭出站检查。分开部署时，在 Gate 进程中配置 Moss 和代理实际生效的较小上限 |
 | `AGENT_GATE_MAX_RECORD_BYTES` | 限制单条 `command`、`action_detail` 字段的留存长度。超限内容保留头部及截断标记 |
 | `AGENT_GATE_DISK_DEGRADE_PERCENT` | 剩余磁盘空间低于指定百分比时，进一步缩短命令和原因字段，省略描述 |
 | `AGENT_GATE_ARCHIVE_THRESHOLD`、`AGENT_GATE_ARCHIVE_KEEP` | 触发归档的记录数及主库保留条数。维护线程在启动时和运行期间每 6 小时检查一次 |

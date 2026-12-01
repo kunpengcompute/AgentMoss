@@ -14,7 +14,8 @@ from typing import Any, Optional
 import httpx
 from loguru import logger
 
-from ..config import get_config
+from ..config import get_config, moss_max_body_bytes
+from .moss_request_budget import encode_within_limit, prepare_analyze_body
 
 #: AgentMoss 的 token 解析结果缓存：(值, 过期时间)。用 TTL 而不是永久缓存，
 #: 这样 AgentMoss 首次启动生成 token 晚于 AgentGate 时能自愈，不用重启。
@@ -285,6 +286,16 @@ class MossClient:
         auth_retried = False
         delivery_uncertain = False
         auth_rejected = False
+        body_limit = moss_max_body_bytes()
+        prepared = None
+        content = None
+        content_uncertain = False
+
+        def with_history_notice(result: dict) -> dict:
+            if prepared is not None and prepared.notice:
+                result["degraded"] = [*(result.get("degraded") or []), prepared.notice]
+            return result
+
         while attempt < max_attempts:
             display_attempt = attempt + 1
             attempt += 1
@@ -297,18 +308,40 @@ class MossClient:
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             try:
+                body_kwargs = {"json": payload}
+                if body_limit > 0:
+                    if prepared is None:
+                        prepared = prepare_analyze_body(payload, body_limit)
+                        if prepared is None:
+                            logger.warning("AgentMoss 出站请求超限：去掉历史仍超过 {}B", body_limit)
+                            return {
+                                "decision": "Deny",
+                                "reason": f"去掉历史后，请求体仍超过 AgentMoss 出站上限 {body_limit} 字节",
+                                "risk_level": "high",
+                                "risk_type": "request_too_large",
+                                "source": "gateway_request_too_large",
+                            }
+                        content = prepared.content
+                    if delivery_uncertain and not content_uncertain:
+                        retry_payload = {**prepared.payload, "gate_delivery_uncertain": True}
+                        content = encode_within_limit(retry_payload, body_limit)
+                        if content is None:
+                            raise ValueError("AgentMoss retry exceeded its calculated byte budget")
+                        content_uncertain = True
+                    headers["Content-Type"] = "application/json"
+                    body_kwargs = {"content": content}
                 response = await self._client.post(
                     f"{self._base_url}/api/v1/analyze",
-                    json=payload,
                     headers=headers,
+                    **body_kwargs,
                 )
                 if gate_call_id and response.status_code == 429:
                     if response.headers.get(_GATE_RATE_LIMITED_CALL_ID_HEADER) != gate_call_id:
-                        return self._gate_protocol_rejection("unconfirmed rate limit response")
-                    return {
+                        return with_history_notice(self._gate_protocol_rejection("unconfirmed rate limit response"))
+                    return with_history_notice({
                         **self._fail_closed_response("AgentMoss analysis rate limited", request=request),
                         **gate_audit,
-                    }
+                    })
                 response.raise_for_status()
                 result = response.json()
                 if gate_call_id and (
@@ -316,9 +349,10 @@ class MossClient:
                     or result.get("gate_call_id") != gate_call_id
                     or result.get("decision") not in ("Allow", "Deny")
                 ):
-                    return self._gate_protocol_rejection("unconfirmed analysis response")
+                    return with_history_notice(self._gate_protocol_rejection("unconfirmed analysis response"))
                 result = _without_gate_fields(result)
                 result.update(gate_audit)
+                with_history_notice(result)
                 logger.debug(
                     f"AgentMoss response: decision={result.get('decision')}, "
                     f"duration={result.get('analysis_duration_ms', 0)}ms"
@@ -362,7 +396,7 @@ class MossClient:
                         auth_rejected = True
                         gate_token = resolve_moss_gate_token()
                         if not gate_token:
-                            return self._gate_protocol_rejection("dedicated credential unavailable")
+                            return with_history_notice(self._gate_protocol_rejection("dedicated credential unavailable"))
                     else:
                         resolve_moss_token(force=True)
                     logger.warning("AgentMoss 返回 401，已重新读取访问 token，重试一次")
@@ -370,7 +404,7 @@ class MossClient:
                 logger.warning(f"{last_error} (attempt {display_attempt})")
                 if gate_call_id:
                     if not 500 <= status_code < 600:
-                        return self._gate_protocol_rejection(last_error)
+                        return with_history_notice(self._gate_protocol_rejection(last_error))
                     if status_code == 503 and e.response.headers.get(_GATE_BUSY_CALL_ID_HEADER) == gate_call_id:
                         # Moss 已确认专用身份，且本次尝试尚未分析。
                         auth_rejected = False
@@ -382,7 +416,7 @@ class MossClient:
 
             except Exception as e:
                 if gate_call_id:
-                    return self._gate_protocol_rejection("invalid analysis response")
+                    return with_history_notice(self._gate_protocol_rejection("invalid analysis response"))
                 last_error = f"AgentMoss unexpected error: {e}"
                 logger.warning(f"{last_error} (attempt {display_attempt})")
                 break
@@ -399,11 +433,11 @@ class MossClient:
         risk_type = "analysis_timeout" if is_timeout else "service_unavailable"
         reason_prefix = "AgentMoss analysis timeout" if is_timeout else "AgentMoss security service unavailable"
         if auth_rejected:
-            return self._gate_protocol_rejection(last_error)
-        return {
+            return with_history_notice(self._gate_protocol_rejection(last_error))
+        return with_history_notice({
             **self._fail_closed_response(last_error, risk_type, reason_prefix, request=request),
             **gate_audit,
-        }
+        })
 
     async def review(self, agent_id: str = "", db_path: str = "") -> None:
         """低频回顾：让 AgentMoss 从 AgentGate 本地存储直读全量 tool_calls。
