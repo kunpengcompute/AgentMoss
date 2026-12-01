@@ -93,7 +93,9 @@ def test_concurrent_writers_have_one_winner(atomic_service, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "content", ["", "new\r\ntext\x00尾部", "'\n__import__('os').remove('unrelated')\n", "x" * 300000]
+    "content",
+    ["", "new\r\ntext\x00尾部", "'\n__import__('os').remove('unrelated')\n", "x" * 300000],
+    ids=["empty", "unicode-control-characters", "code-like-text", "large"],
 )
 def test_creation_preserves_content_and_existing_target(atomic_service, tmp_path, content):
     (backend, _), service = atomic_service
