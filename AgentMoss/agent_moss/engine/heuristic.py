@@ -2340,14 +2340,15 @@ class CommandPatternScanner:
             if manager is None:
                 return None
             manager.start()
-            if any(guard_text(text) for text in scan_texts):
+            unique_texts = dict.fromkeys(scan_texts)
+            if any(guard_text(text) for text in unique_texts):
                 return None
             identities = tuple((rule["pattern"], rule["regex"].flags) for rule in active)
             binding = manager.bind_patterns(identities)
             if binding is None or not binding.covered:
                 return None
             candidates = set(range(len(active))) - binding.covered
-            for text in scan_texts:
+            for text in unique_texts:
                 # Each rule has one expression; union complete variant hits.
                 candidates.update(binding.candidates(text))
             return candidates
