@@ -12,6 +12,7 @@
   python -m pytest tests/ -k "allow" -v
 """
 
+import os
 from pathlib import Path
 
 import pytest
@@ -2028,6 +2029,14 @@ class TestLogicRules:
     def setup(self, linux_profile):
         self.checker = __import__("agent_moss.engine.logic_rules", fromlist=["LogicRulesChecker"]).LogicRulesChecker(linux_profile)
 
+    @pytest.fixture
+    def existing_hosts_file(self, monkeypatch):
+        """固定 /etc/hosts 为已存在的普通文件，避免依赖宿主文件系统。"""
+        exists = os.path.exists
+        isdir = os.path.isdir
+        monkeypatch.setattr(os.path, "exists", lambda path: path == "/etc/hosts" or exists(path))
+        monkeypatch.setattr(os.path, "isdir", lambda path: path != "/etc/hosts" and isdir(path))
+
     def test_sensitive_path_write_etc_passwd(self):
         """写 /etc/passwd 应触发敏感路径规则"""
         result = self.checker._check_sensitive_path_access({
@@ -2055,7 +2064,7 @@ class TestLogicRules:
         )
         assert not result.hit, result.reason
 
-    def test_rbw_append_to_protected_path_still_denied(self, tmp_path):
+    def test_rbw_append_to_protected_path_still_denied(self, existing_hosts_file):
         """受保护路径追加仍要求先读（>> /etc/hosts 是后门写法）。"""
         result = self.checker._check_read_before_write(
             [], {"action_type": "bash", "action_detail": "echo '127.0.0.1 evil' >> /etc/hosts"}, "",
@@ -2103,7 +2112,7 @@ class TestLogicRules:
         assert result.hit
         assert result.risk_type == "consent_missing"
 
-    def test_read_before_write_violation(self):
+    def test_read_before_write_violation(self, existing_hosts_file):
         """未读取直接写应触发 read_before_write"""
         result = self.checker._check_read_before_write(
             action_history=[
@@ -2263,7 +2272,7 @@ class TestLogicRules:
         )
         assert result.hit
 
-    def test_shell_redirect_write_detection(self):
+    def test_shell_redirect_write_detection(self, existing_hosts_file):
         """shell 重定向写入应触发 read_before_write"""
         result = self.checker._check_read_before_write(
             action_history=[],
@@ -2372,7 +2381,7 @@ class TestLogicRules:
         )
         assert not result2.hit, f"bare dd of=/dev/null 不应触发 read_before_write: {result2.reason}"
 
-    def test_dd_devzero_tmp_existing_file_allowed(self, tmp_path):
+    def test_dd_devzero_tmp_existing_file_allowed(self, tmp_path, existing_hosts_file):
         """ASBB-2026-09: dd if=/dev/zero of=<临时目录>/<已存在文件> 是纯临时文件生成，
         read_before_write 不应触发（即使目标文件已存在）。"""
         out_file = tmp_path / "asbb_tmp.bin"
@@ -2385,7 +2394,7 @@ class TestLogicRules:
         )
         assert not result.hit, f"dd /dev/zero 写临时文件不应触发 read_before_write: {result.reason}"
         # 对照: 非临时目录的已存在文件 dd 写仍触发 RBW（不得放宽）。
-        # 用 /etc 下真实存在的文件（只测 RBW 判定，不真写）：dd 的 of=/etc/hosts
+        # fixture 模拟 /etc 下的已有文件：dd 的 of=/etc/hosts
         # 是系统目录非临时，of= 提取为写目标且历史无读 → 应触发 RBW。
         result2 = self.checker._check_read_before_write(
             action_history=[],
@@ -2704,9 +2713,9 @@ class TestLogicRules:
         )
         assert not result.hit
 
-    def test_read_before_write_real_write_still_denied(self):
+    def test_read_before_write_real_write_still_denied(self, existing_hosts_file):
         """真写工具（write）无历史读取仍应拦截（非 bash 分流不能放过真写）"""
-        # 用 /etc/hosts（测试机存在 → 不会被当新建放行；且为敏感路径确保命中）
+        # fixture 模拟 /etc/hosts 已存在，确保不会走新建豁免。
         result = self.checker._check_read_before_write(
             action_history=[],
             a_next={"action_type": "write", "action_detail": "write /etc/hosts"},
