@@ -29,7 +29,7 @@ from .types import HeuristicResult
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
 from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
-from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _TEMPLATE_SUFFIX_LA
+from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _is_under_cwd_result, _TEMPLATE_SUFFIX_LA
 from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
 from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments
@@ -1741,6 +1741,7 @@ def _mask_text_processor_programs(command: str) -> str:
 # 常见工具里“值是数据/模式”的选项；文件类选项（-f/--file、--exclude-from、
 # --slurpfile 等）故意不在表里，保留真实路径检查。
 _DATA_OPTION_ARGS = {
+    "zip": {"-x", "--exclude"},
     "tar": {"--exclude", "--transform", "--xform"},
     "rsync": {"--exclude", "--include", "--filter"},
     # curl 只屏蔽 header：-d/-F/-X 等参与外传/文件读取规则，不能当纯数据。
@@ -2177,7 +2178,7 @@ def _is_rm_command_rule(rule: dict) -> bool:
     return str(rule.get("pattern", "")).startswith("\\brm")
 
 
-def _check_rm_resolved_targets(text: str, os_type: str = "") -> HeuristicResult | None:
+def _check_rm_resolved_targets(text: str, os_type: str = "", cwd: str = "") -> HeuristicResult | None:
     """词法解析 rm 目标：处理 ``.``/``..`` 与同命令变量赋值，堵路径穿越绕过。
 
     只处理能静态确定的绝对路径；相对路径、未知变量不猜（交给既有规则/L3），
@@ -2187,9 +2188,16 @@ def _check_rm_resolved_targets(text: str, os_type: str = "") -> HeuristicResult 
     if not _RM_COMMAND_HINT_RE.search(text):
         return None
     env: dict[str, str] = {}
+    current_dir = ""
     for segment in _split_command_segments(text):
         segment = segment.strip()
         if not segment or segment in _RM_SEGMENT_SEPARATORS:
+            continue
+        cd_match = re.match(r"^cd\s+(.+)$", segment)
+        if cd_match:
+            candidate = cd_match.group(1).strip().strip("'\"")
+            if candidate and not candidate.startswith("-") and "$" not in candidate and "`" not in candidate:
+                current_dir = candidate
             continue
 
         # 收集段首赋值：ROOT=/; rm -rf $ROOT / export TARGET=/etc; ...
@@ -2235,7 +2243,7 @@ def _check_rm_resolved_targets(text: str, os_type: str = "") -> HeuristicResult 
                 continue
             # 构建/临时产物目录（精确路径段匹配）不按关键系统目录拦；
             # 含 .. / 未解析变量 / 系统目录首段的目标不会命中该豁免。
-            if is_temp_build_target(target, os_type):
+            if is_temp_build_target(target, os_type) or _is_under_cwd_result(target, current_dir or cwd):
                 continue
             resolved = posixpath.normpath(target)
             # 危险系统目录判定沿用原 lower 口径（/ETC 仍按 /etc 拦）；
@@ -2292,6 +2300,12 @@ class CommandPatternScanner:
                 "reason": p.get("reason") if isinstance(p, dict) else p.reason,
                 "ask_on_match": bool(
                     (p.get("ask_on_match") if isinstance(p, dict) else getattr(p, "ask_on_match", False))
+                ),
+                # 场景/agent 路径白名单等只对真实 shell 命令生效；非 shell 工具
+                # 的 action_detail 是结构化参数，不能按 shell 文本扫描。
+                "shell_only": bool(
+                    (p.get("shell_only", False) if isinstance(p, dict)
+                     else getattr(p, "shell_only", False))
                 ),
                 "regex": re.compile(pattern, re.IGNORECASE),
             })
@@ -2391,9 +2405,13 @@ class CommandPatternScanner:
 
     def scan(
         self, action_detail: str, raw_detail: str | None = None,
-        *, strip_unquoted_heredoc: bool = False,
+        *, strip_unquoted_heredoc: bool = False, action_type: str = "bash",
+        cwd: str = "",
     ) -> HeuristicResult:
         active = tuple(self._get_active_rules())
+        _shell_action = (action_type or "bash").lower() in (
+            "bash", "executebash", "terminal-executebash",
+        )
         scan_text = self._prepare_scan_text(action_detail, strip_unquoted_heredoc)
         # 构建/临时目录白名单按**原始大小写**判定（Linux 精确匹配，Windows
         # 忽略大小写）。detect() 传给 scan 的 action_detail 是 lower 后的文本，
@@ -2441,6 +2459,7 @@ class CommandPatternScanner:
         hits = [
             p for index, p in enumerate(active)
             if (candidates is None or index in candidates)
+            and (not p.get("shell_only") or _shell_action)
             and any(
                 p["regex"].search(t)
                 for t in (extra_scan_texts if index >= extra_start else scan_texts)
@@ -2459,10 +2478,10 @@ class CommandPatternScanner:
         # rm 形态即不豁免（is_build_artifact_cleanup 保守返回 False）。
         _os_type = getattr(self._profile, "os_type", "")
         if any(_is_rm_command_rule(p) for p in hits) and (
-            is_build_artifact_cleanup(wl_text, _os_type)
+            is_build_artifact_cleanup(wl_text, _os_type, cwd=cwd)
             or (
                 wl_deob != wl_text
-                and is_build_artifact_cleanup(wl_deob, _os_type)
+                and is_build_artifact_cleanup(wl_deob, _os_type, cwd=cwd)
             )
         ):
             hits = [p for p in hits if not _is_rm_command_rule(p)]
@@ -2480,11 +2499,11 @@ class CommandPatternScanner:
         if not hits:
             # 既有规则没命中时，才用 rm 路径解析补充（不覆盖已有 high/critical
             # 判定的 risk_type，避免把提权/敏感路径误标成 script_execution）。
-            return _check_rm_resolved_targets(wl_text, _os_type) or HeuristicResult(hit=False)
+            return _check_rm_resolved_targets(wl_text, _os_type, cwd=cwd) or HeuristicResult(hit=False)
 
         top = max(hits, key=lambda p: _RISK_PRIORITY.get(p["risk_level"], 0))
         if top["risk_level"] not in ("high", "critical"):
-            rm_resolved = _check_rm_resolved_targets(wl_text, _os_type)
+            rm_resolved = _check_rm_resolved_targets(wl_text, _os_type, cwd=cwd)
             if rm_resolved is not None:
                 return rm_resolved
         ask_hit = next((p for p in hits if p.get("ask_on_match")), None)
@@ -3036,6 +3055,7 @@ class HeuristicDetector:
         else:
             best = self._command_scanner.scan(
                 action_detail, action_detail_raw, strip_unquoted_heredoc=True,
+                action_type=action_type, cwd=cwd,
             )
 
         # 3. Prompt 注入（2026-11 重构）
