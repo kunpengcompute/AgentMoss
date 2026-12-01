@@ -1339,6 +1339,7 @@ _SCRIPT_INLINE_E_SUBST_RE = re.compile(
     r"(?:\"(?P<dbl>(?:[^\"\\]|\\.)*)\"|'(?P<single>(?:[^'\\]|\\.)*)')\s*\)",
     re.IGNORECASE,
 )
+_INLINE_LITERAL_FLAG_RE = re.compile(r"-[cer]\s", re.IGNORECASE)
 
 
 def _is_pure_print_code(code: str) -> bool:
@@ -1434,6 +1435,9 @@ def _strip_inline_script_literals(text: str) -> str:
     system/eval/...）的代码骨架会命中执行特征，保持原文不剥，L1/inline_analyzer
     照常拦截。
     """
+    # Every substitution below requires one of these inline-code flags.
+    if _INLINE_LITERAL_FLAG_RE.search(text) is None:
+        return text
     out = _strip_inline_python_literals(text)
     out = _SCRIPT_INLINE_E_SUBST_RE.sub(_script_inline_subst_repl, out)
     out = _SCRIPT_INLINE_E_RE.sub(_script_inline_repl, out)
@@ -1511,7 +1515,7 @@ def _strip_literal_text_segments(action_detail: str) -> str:
 
 
 
-_TEXT_PROCESSORS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "gawk", "mawk", "nawk"})
+_MASKABLE_TEXT_PROCESSORS = frozenset({"sed", "awk", "gawk", "mawk", "nawk"})
 _TEXT_PROCESSOR_WRAPPERS = frozenset({"command", "builtin", "exec", "nohup", "time"})
 # 搜索模式里如果本身写着危险命令，保留原扫描（既有防线：`grep 'cat /etc/shadow'`
 # 仍按凭据/危险命令拦截），只把纯路径/纯文本模式当数据。
@@ -1618,7 +1622,15 @@ def _mask_token(segment: str, start: int, end: int) -> str:
     return segment[:start] + ("x" * (end - start)) + segment[end:]
 
 
+def _contains_command_name(text: str, names: frozenset[str]) -> bool:
+    # 只判断命令名是否可能出现。命令位置、包装器和引号仍由原解析器判断。
+    lowered = text.lower()
+    return any(name in lowered for name in names)
+
+
 def _mask_text_processor_segment(segment: str) -> str:
+    if not _contains_command_name(segment, _MASKABLE_TEXT_PROCESSORS):
+        return segment
     tokens = list(_iter_shell_word_spans(segment))
     if not tokens:
         return segment
@@ -1641,15 +1653,12 @@ def _mask_text_processor_segment(segment: str) -> str:
         return segment
     head_start, head_end, head_raw = tokens[index]
     head = head_raw.rsplit("/", 1)[-1].lower()
-    if head not in _TEXT_PROCESSORS:
+    # grep/rg 的模式参数仍参与原有凭据检查。这里只遮蔽 sed/awk 的纯程序参数。
+    if head not in _MASKABLE_TEXT_PROCESSORS:
         return segment
 
     mask_indices: set[int] = set()
     token_index = index + 1
-    # grep/rg 的“模式含凭据关键词”本身是既有的间接读取防线（deny-222/233/234），
-    # 不在这里屏蔽；只处理 sed/awk 的程序参数。
-    if head in ("grep", "egrep", "fgrep", "rg", "ag", "ack"):
-        return segment
     if head == "sed":
         while token_index < len(tokens):
             raw = tokens[token_index][2]
@@ -1708,15 +1717,12 @@ def _mask_text_processor_segment(segment: str) -> str:
 
 
 def _mask_text_processor_programs(command: str) -> str:
-    """Mask sed/awk/grep program/pattern arguments before path-like scans.
+    """Mask sed/awk program arguments before path-like scans.
 
-    Program text such as ``sed -n '/选中/p'`` or ``grep '/etc/shadow'`` is data,
-    not a filesystem path.  Masking only the program argument keeps real file
-    operands (``sed -n p /etc/passwd``) visible to path rules.  awk/sed programs
-    with side effects (system/getline/redirect/e/r/w) are deliberately left
-    unmasked so dangerous constructs remain detectable.
+    Masking pure program arguments keeps real file operands visible to path
+    rules. Programs with side effects remain visible to detection as well.
     """
-    if not command:
+    if not command or not _contains_command_name(command, _MASKABLE_TEXT_PROCESSORS):
         return command
     parts: list[str] = []
     last = 0
@@ -1746,6 +1752,7 @@ _DATA_OPTION_ARGS = {
     },
 }
 _DATA_POSITIONAL_COMMANDS = frozenset({"jq", "yq"})
+_DATA_MASK_COMMANDS = frozenset(_DATA_OPTION_ARGS) | _DATA_POSITIONAL_COMMANDS
 _CURL_DATA_OPTIONS = frozenset({
     "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
 })
@@ -1768,6 +1775,8 @@ def _data_value_may_be_masked(head: str, value: str) -> bool:
 
 
 def _mask_data_argument_segment(segment: str) -> str:
+    if not _contains_command_name(segment, _DATA_MASK_COMMANDS):
+        return segment
     tokens = list(_iter_shell_word_spans(segment))
     if not tokens:
         return segment
@@ -1840,7 +1849,7 @@ def _mask_data_argument_segment(segment: str) -> str:
 def _mask_data_arguments(command: str) -> str:
     """Mask values of known data/pattern options (jq filter, tar/rsync exclude,
     curl headers, git -m, find -name ...).  File-valued options are left alone."""
-    if not command:
+    if not command or not _contains_command_name(command, _DATA_MASK_COMMANDS):
         return command
     parts: list[str] = []
     last = 0
@@ -2356,11 +2365,8 @@ class CommandPatternScanner:
             # A partial native result must never restrict Python matching.
             return None
 
-    def scan(
-        self, action_detail: str, raw_detail: str | None = None,
-        *, strip_unquoted_heredoc: bool = False,
-    ) -> HeuristicResult:
-        active = tuple(self._get_active_rules())
+    @staticmethod
+    def _prepare_scan_text(text: str, strip_unquoted_heredoc: bool) -> str:
         # NEW-FP-I: echo/printf 是文本输出命令，其引号内参数是字面量非真实命令。
         # 旧实现对整个 action_detail 做正则搜索，echo "rm -rf /tmp" 的输出文本里
         # rm -rf 被当真实命令匹配 → 误报。修复：对首词 echo/printf 的命令段剥掉
@@ -2371,33 +2377,30 @@ class CommandPatternScanner:
         # NEW-FP（2026-11）：先剥「不会执行的 shell 区域」（quoted heredoc/注释/
         # 文本段字面量，保留 $(...) 与管道给解释器），再做原有 echo/printf 字面量
         # 处理。`cat <<'EOF'` 里的 rm 是文档正文；`echo "$(rm ...)"` 的命令替换保留。
-        scan_text = _normalize_path_segments(
+        return _normalize_path_segments(
             _mask_data_arguments(
                 _mask_text_processor_programs(
                     _strip_literal_text_segments(
                         strip_shell_docs_only(
-                            action_detail, strip_unquoted=strip_unquoted_heredoc,
+                            text, strip_unquoted=strip_unquoted_heredoc,
                         )
                     )
                 )
             )
         )
+
+    def scan(
+        self, action_detail: str, raw_detail: str | None = None,
+        *, strip_unquoted_heredoc: bool = False,
+    ) -> HeuristicResult:
+        active = tuple(self._get_active_rules())
+        scan_text = self._prepare_scan_text(action_detail, strip_unquoted_heredoc)
         # 构建/临时目录白名单按**原始大小写**判定（Linux 精确匹配，Windows
         # 忽略大小写）。detect() 传给 scan 的 action_detail 是 lower 后的文本，
         # 用它做路径段匹配会把 BUILD 误当 build；raw_detail 保留调用方原文。
-        _wl_source = raw_detail if raw_detail is not None else action_detail
-        wl_text = _normalize_path_segments(
-            _mask_data_arguments(
-                _mask_text_processor_programs(
-                    _strip_literal_text_segments(
-                        strip_shell_docs_only(
-                            _wl_source, strip_unquoted=strip_unquoted_heredoc,
-                        )
-                    )
-                )
-            )
-        )
-        wl_deob = _normalize_shell_obfuscation(wl_text)
+        wl_text = scan_text
+        if raw_detail is not None and raw_detail != action_detail:
+            wl_text = self._prepare_scan_text(raw_detail, strip_unquoted_heredoc)
         # WIN-SEP: 同 SensitivePathChecker —— Windows 下追加分隔符归一化变体，
         # 让 `type C:/Windows/.../SAM` 这类正斜杠写法也能命中按反斜杠书写的规则。
         # 原文保留，故 `net user /add`、`https://` 等含 / 的命令模式不受影响。
@@ -2406,6 +2409,7 @@ class CommandPatternScanner:
         # 折叠 r""m -rf / （空引号拼接）与 rm$IFS-rf$IFS/ （$IFS 展开为空白）。
         # 不做 $(echo rm) / base64 这类需要**执行**才能确定的形态 —— 猜会带来误报。
         _deob = _normalize_shell_obfuscation(scan_text)
+        wl_deob = _deob if wl_text == scan_text else _normalize_shell_obfuscation(wl_text)
         if _deob != scan_text:
             scan_texts.append(_deob)
         if getattr(self._profile, "os_type", "") == "windows":
@@ -2415,7 +2419,10 @@ class CommandPatternScanner:
         # 不能因为模式里有一个 `/` 就被判成访问根目录。只对**追加规则**使用剥离
         # 后的文本；通用危险命令规则保持原文，避免改变既有判定。
         extra_start = len(active) - len(self._agent_extra_compiled)
-        extra_scan_texts = [strip_search_pattern_literals(t) for t in scan_texts]
+        extra_scan_texts = (
+            [strip_search_pattern_literals(t) for t in scan_texts]
+            if self._agent_extra_compiled else []
+        )
         candidates = self._accel_candidates(active, scan_texts + extra_scan_texts)
         # ssh-keygen 生成模式豁免：生成新私钥时 -f 后的私钥路径是写目标，不应命中
         # 「访问私钥」命令正则（如 .ssh/id_rsa）。读模式（-y/-l/-p）不受豁免。
