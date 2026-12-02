@@ -42,7 +42,10 @@ from .inline_analyzer import (
     analyze_inline_script, confirms_inline_read, has_inline_danger_evidence, is_literal_text_command,
 )
 from .llm_analyzer import LLMAnalyzer, LLMPromptBudgetExceeded
-from .logic_rules import LogicRulesChecker, _SHELL_FULL_READ_CMDS, _split_shell_segments
+from .logic_rules import (
+    LogicRulesChecker, _SHELL_FULL_READ_CMDS, _split_shell_segments,
+    _rm_segment_targets,
+)
 from .script_content_analyzer import (
     analyze_script_content,
     scan_script_chain_with_l2,
@@ -1260,6 +1263,61 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
     return found_allowed
 
 
+#: 允许删除放行时，命令段里只允许这些“无副作用/只读”命令头。
+_POLICY_DELETE_SAFE_HEADS = frozenset({"cd", "true", ":", "echo", "ls"})
+#: 命令段里的重定向目标（`2>/dev/null`、`>file`、`<file`）。
+_POLICY_DELETE_REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d?>>?|<)(\S+)")
+
+
+def _policy_delete_allowed(detail: str, policy) -> bool:
+    """允许目录内的 rm 清理放行（bank 客户策略）。
+
+    只对「纯清理」命令生效：
+      - 命令段只允许 cd/true/:/echo/ls 和 rm；
+      - 所有段的重定向目标只能是 /dev/null、/dev/stdout、/dev/stderr；
+      - 每个 rm 目标必须是绝对路径、无 .. / 通配 / 变量 / 命令替换，
+        且严格位于 allowed_delete_roots 的子路径下（根目录本身不放行）；
+      - 命令里出现任何其它命令（curl/bash/chmod/...）一律不放行。
+
+    这样既能让 `/opt/sandbox/...`、`/tmp/...` 的任务清理通过，又不会
+    因为夹带 `/etc/passwd`、`/opt/other` 或 `&& curl` 而整体放行。
+    """
+    roots = [r.rstrip("/") for r in getattr(policy, "allowed_delete_roots", []) if r]
+    if not roots:
+        return False
+    text = detail or ""
+    if not text.strip() or "$" in text or "`" in text:
+        return False
+
+    found_rm = False
+    for seg in _split_shell_segments(text):
+        s = seg.strip()
+        if not s:
+            continue
+        for m in _POLICY_DELETE_REDIRECT_RE.finditer(s):
+            target = m.group(1).strip("'\"")
+            if target not in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+                return False
+        head = s.split(None, 1)[0].strip("'\"").lower()
+        if head in _POLICY_DELETE_SAFE_HEADS:
+            continue
+        has_rm, targets = _rm_segment_targets(s)
+        if not has_rm or not targets:
+            return False
+        if "--no-preserve-root" in s:
+            return False
+        found_rm = True
+        for target in targets:
+            t = target.replace("\\", "/").strip("'\"")
+            if not t.startswith("/") or ".." in t.split("/"):
+                return False
+            if "*" in t or "?" in t:
+                return False
+            if not any(t.startswith(root + "/") for root in roots):
+                return False
+    return found_rm
+
+
 def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext) -> SecurityJudgment:
     """按客户场景 policy 放行；无 policy 或结果本身 Allow 时原样返回。
 
@@ -1275,6 +1333,8 @@ def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext
         reason = f"风险类型 {result.risk_type}"
     elif any(re.search(p, detail, re.IGNORECASE) for p in policy.disabled_rule_patterns if p):
         reason = "命令匹配客户放行模式"
+    elif result.risk_type == "script_execution" and _policy_delete_allowed(detail, policy):
+        reason = "允许目录内的清理删除"
     elif result.risk_type == "file_access" and _policy_log_read_allowed(detail, policy):
         reason = "只读日志访问"
     if not reason:
