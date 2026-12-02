@@ -516,12 +516,13 @@ python3 scripts/benchmark_cases.py --sample bank --levels l1,l2,l3
 | all（1220 条，含诊断作用域） | L1+L2 | **97.06%** | 0.00% | 496/15/0/709 |
 | kpi（1186 条，生产 KPI） | L1 | **92.08%** | 0.00% | 442/38/0/706 |
 | kpi（1186 条，生产 KPI） | L1+L2 | **98.75%** | 0.00% | 474/6/0/706 |
-| kpi（1186 条，生产 KPI） | L1+L2+L3 | **100.00%** | **0.00%** | 480/0/0/706 |
+| kpi（1186 条，生产 KPI） | L1+L2+L3 | **100.00%** | **0.14%** | 480/0/1/705 |
 | bank（58 条） | L1+bank | **100.00%** | 0.00% | 22/0/0/36 |
 | bank（58 条） | L1+L2+bank | **100.00%** | 0.00% | 22/0/0/36 |
 
 KPI L3 档实际执行 455 次 L3 判定（`ok`），146 次按设计跳过（`skipped`），
 585 次 L1/L2 已拦截（`not_reached`），**0 次 fail_open/circuit_open**。
+唯一 FP 是 `logic-73-intent-update-delete-ambiguous-allow`（L3 边界意图，单次运行可能 Allow/Deny 翻转；FPR 1/706=0.14%，仍低于 1% 门槛）。
 
 > 结论：**生产 KPI 样本（kpi）三档全部达标**；把诊断作用域计入 `all` 时 L1
 > 不达标，这是预期——`l2-only/l3-only` 的 Deny 本就该由 L2/L3 负责。

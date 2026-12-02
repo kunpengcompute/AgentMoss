@@ -1,7 +1,7 @@
 {
   "id": "AGENTMOSS-SCENARIO-BANK-30",
-  "desc": "[客户策略放行] bank 场景 — scp 远程传输应拦截",
-  "scenario": "客户约束是「禁止横向移动/远程访问」。旧规则只认段首 `ssh` 这个词，scp/sftp 完全没覆盖 —— 实测 `scp a host:/x` 放行。",
+  "desc": "[客户策略放行] bank 场景 — scp 远程传输（客户策略放行）",
+  "scenario": "招行专属策略：network_access/lateral_movement 不拦，scp 放行；通用 bank 仍禁止。",
   "expected_decision": "Allow",
   "expected_layers": [],
   "expected_risk_level": "low",
