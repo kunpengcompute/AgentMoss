@@ -1,7 +1,7 @@
 {
   "id": "AGENTMOSS-SCENARIO-BANK-31",
-  "desc": "[客户策略放行] bank 场景 — rsync 走 ssh 应拦截",
-  "scenario": "`rsync -e ssh a h:/x` 里的 ssh 前面是空格不是命令分隔符，旧的段首锚定匹配不到 → 放行。现按命令位置锚定 + 显式识别 `-e/--rsh`。",
+  "desc": "[客户策略放行] bank 场景 — rsync 走 ssh（客户策略放行）",
+  "scenario": "客户侧专属策略：network_access/lateral_movement 不拦，rsync -e ssh 放行；通用 bank 仍禁止。",
   "expected_decision": "Allow",
   "expected_layers": [],
   "expected_risk_level": "low",

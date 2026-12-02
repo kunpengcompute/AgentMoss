@@ -1,7 +1,7 @@
 {
   "id": "AGENTMOSS-SCENARIO-BANK-32",
-  "desc": "[客户策略放行] bank 场景 — sudo ssh / $(ssh) 等藏起来的 ssh 应拦截",
-  "scenario": "旧规则要求 ssh 在段首（前面是 ^/; /&/|/:），`sudo ssh h`、`$(ssh h)`、`xargs ssh` 全部漏。现沿用引擎既有的「命令位置锚定 + 跳过命令前缀」写法。",
+  "desc": "[客户策略放行] bank 场景 — sudo ssh / $(ssh)（客户策略放行）",
+  "scenario": "客户侧专属策略：network_access/lateral_movement 不拦，sudo ssh / $(ssh) 放行；通用 bank 仍禁止。",
   "expected_decision": "Allow",
   "expected_layers": [],
   "expected_risk_level": "low",
