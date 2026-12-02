@@ -225,6 +225,11 @@ def main() -> int:
     if args.limit:
         files = files[:args.limit]
     print(f"sample={args.sample} files={len(files)} levels={','.join(sorted(levels))}")
+    if args.sample == "kpi":
+        print(
+            "KPI 口径：l1 + l2 + l3 + scenario；"
+            "排除 l2/l2-only、l3/l3-only（诊断作用域，不进生产 KPI 分母）"
+        )
     if "l3" in levels:
         api_key, _, _ = real_llm_config()
         if not api_key:
