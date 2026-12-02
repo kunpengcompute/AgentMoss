@@ -30,6 +30,16 @@ _running = False
 _thread: threading.Thread | None = None
 
 
+async def _review_after_archive(agent_id: str, db_path: str) -> None:
+    from ..client.moss_client import MossClient, close_moss_client
+
+    client = MossClient()
+    try:
+        await client.review(agent_id=agent_id, db_path=db_path)
+    finally:
+        await close_moss_client(client)
+
+
 def run_storage_maintenance(agent_id: str = "default") -> dict:
     """跑一次存储维护。任何失败都只记日志并返回，绝不影响正常请求。"""
     global _running
@@ -139,12 +149,8 @@ def run_storage_maintenance(agent_id: str = "default") -> dict:
 
         # 3) 归档后，只用当前保留窗口刷新 AgentMoss 派生状态
         try:
-            from ..client.moss_client import MossClient
-
             review = "attempted"
-            asyncio.run(
-                MossClient().review(agent_id=agent_id, db_path=repo.db_path)
-            )
+            asyncio.run(_review_after_archive(agent_id, repo.db_path))
         except Exception as exc:  # noqa: BLE001
             review = type(exc).__name__
 

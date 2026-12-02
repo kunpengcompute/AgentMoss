@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -17,10 +18,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from loguru import logger
 
+from ..collector.hostname_cache import HostnamePublicIpCache
 from . import security as sp
 from .dashboard import dashboard_router, router as dash_api_router
 from .middleware import RequestLoggingMiddleware
-from .routes import router
+from .routes import router, shutdown_reviews
 
 
 #: 页面级鉴权自己处理的路径（浏览器没法把 Bearer 头交给 HTML 导航）。
@@ -122,11 +124,23 @@ def _rate_key(request, principal: str) -> str:
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if app.state.hostname_cache.closed:
+            app.state.hostname_cache = HostnamePublicIpCache()
+        try:
+            yield
+        finally:
+            app.state.hostname_cache.close()
+            await shutdown_reviews()
+
     app = FastAPI(
         title="AgentGate",
         description="AI Agent Data Collection & Security Analysis Gateway",
         version=__version__,
+        lifespan=lifespan,
     )
+    app.state.hostname_cache = HostnamePublicIpCache()
 
     # Middleware
     #

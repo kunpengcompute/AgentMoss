@@ -206,7 +206,10 @@ class Config:
                 sub_key = config_key[len(section) + 1:]
                 target = self._data[section]
                 if isinstance(target, dict) and sub_key in target:
-                    target[sub_key] = self._coerce_type(value, target[sub_key])
+                    if section == "collector" and sub_key == "timeout":
+                        target[sub_key] = float(value)
+                    else:
+                        target[sub_key] = self._coerce_type(value, target[sub_key])
                 break
 
     # ---- helpers ----

@@ -1,15 +1,19 @@
 """FastAPI route handlers for AgentGate service."""
 
 import asyncio
+import inspect
 import os
 import socket
 import time
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from loguru import logger
+from starlette.concurrency import run_in_threadpool
 
+from ..client import moss_client as moss_client_module
 from ..client.moss_client import resolve_moss_gate_token
 from . import security as sp
 from .dashboard import broadcast_event
@@ -36,10 +40,26 @@ def get_orchestrator():
     return _get_orch()
 
 
-def get_moss_client():
-    """Dependency: get MossClient."""
-    from ..client.moss_client import MossClient
-    return MossClient()
+async def get_moss_client(request: Request) -> AsyncIterator[moss_client_module.MossClient]:
+    """Own the request's client until it is handed to a review task."""
+    building = asyncio.get_running_loop().create_task(run_in_threadpool(moss_client_module.MossClient))
+    try:
+        client = await asyncio.shield(building)
+    except asyncio.CancelledError:
+        # The constructor can finish in its worker after the request is cancelled.
+        try:
+            client = await building
+        except Exception:
+            pass
+        else:
+            await moss_client_module.close_moss_client(client)
+        raise
+    try:
+        request.state.gate_owned_moss_client = client
+        yield client
+    finally:
+        if request.state.gate_owned_moss_client is client:
+            await moss_client_module.close_moss_client(client)
 
 
 def get_normalizer():
@@ -58,33 +78,61 @@ router = APIRouter(prefix="/api/v1")
 _REVIEW_INTERVAL = 100
 _review_counter = 0
 
-#: 持有 fire-and-forget 任务的强引用，防止被 asyncio 提前 GC。
-_review_tasks: set = set()
+#: 持有 review 和连接关闭任务的强引用，直到各自完成。
+_review_tasks: dict[asyncio.Task[None], moss_client_module.MossClient | None] = {}
+_review_close_tasks: set[asyncio.Task[None]] = set()
 
 
-def _maybe_trigger_review(moss_client, agent_id: str, repo) -> None:
-    """低频回顾触发（fire-and-forget）。
+def _finish_review(task: asyncio.Task[None]) -> None:
+    try:
+        client = _review_tasks.pop(task)
+    except KeyError:
+        return
+    if client is not None:
+        # 完成回调在任务尚未启动就取消时也会执行。
+        closing = task.get_loop().create_task(moss_client_module.close_moss_client(client))
+        _review_close_tasks.add(closing)
+        closing.add_done_callback(_review_close_tasks.discard)
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        logger.warning("AgentMoss review failed: {!r}", exc)
 
-    每 N 条落库投递一次，让 AgentMoss 直读本地存储重建链状态、提取待攻击
-    前序。与实时判定完全解耦：任务不 await，失败只记日志。
 
-    Args:
-        moss_client: 本次请求注入的 MossClient（复用其连接配置）。
-        agent_id: 目标 agent 标识（AgentMoss 状态库分桶用）。
-        repo: 本次工具调用实际写入的 Repository。
-    """
+async def shutdown_reviews() -> None:
+    """Cancel reviews and await their client close tasks on the current loop."""
+    loop = asyncio.get_running_loop()
+    reviews = [task for task in _review_tasks if task.get_loop() is loop]
+    for task in reviews:
+        task.cancel()
+    if reviews:
+        await asyncio.gather(*reviews, return_exceptions=True)
+        # 已完成的 review 可能还有未执行的完成回调。
+        for task in reviews:
+            _finish_review(task)
+    closures = [task for task in _review_close_tasks if task.get_loop() is loop]
+    if closures:
+        await asyncio.gather(*closures, return_exceptions=True)
+
+
+def _maybe_trigger_review(
+    moss_client: moss_client_module.MossClient, agent_id: str, repo, *, close_client: bool = False,
+) -> bool:
+    """每 100 条落库投递一次，成功登记后接管由 Gate 创建的客户端。"""
     global _review_counter
     _review_counter += 1
     if _review_counter % _REVIEW_INTERVAL != 0:
-        return
+        return False
+    review = None
     try:
-        task = asyncio.create_task(
-            moss_client.review(agent_id=agent_id, db_path=repo.db_path)
-        )
-        _review_tasks.add(task)
-        task.add_done_callback(_review_tasks.discard)
+        review = moss_client.review(agent_id=agent_id, db_path=repo.db_path)
+        task = asyncio.create_task(review)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("review trigger skipped: {}", exc)
+        if inspect.iscoroutine(review):
+            review.close()
+        logger.warning("AgentMoss review scheduling failed: {!r}", exc)
+        return False
+    _review_tasks[task] = moss_client if close_client else None
+    task.add_done_callback(_finish_review)
+    return True
 
 
 def _agent_gate_version() -> str:
@@ -190,8 +238,13 @@ async def analyze(
         os_type=os_type,
     )
 
-    # 2. Collect system context (in background thread pool)
-    context = orchestrator.collect()
+    # 2. The application factory supplies the cache for asynchronous collection.
+    collect_async = getattr(orchestrator, "collect_async", None)
+    hostname_cache = getattr(request.app.state, "hostname_cache", None)
+    if collect_async is None or hostname_cache is None:
+        context = orchestrator.collect()
+    else:
+        context = await collect_async(hostname_cache)
 
     # 3. Normalize to AgentMoss format (includes DB action_history lookup)
     moss_request = await normalizer.normalize(input_data, context)
@@ -250,7 +303,9 @@ async def analyze(
     # 8. 低频回顾（fire-and-forget）：每 N 条落库触发一次，让 AgentMoss 直读
     #     本地存储重建链状态 + 提取待攻击前序。对齐 TS 版 v1/routes.ts；
     #     不阻塞本次响应，失败也不影响已算出的判定。
-    _maybe_trigger_review(moss_client, agent_id, repo)
+    owns_moss_client = getattr(request.state, "gate_owned_moss_client", None) is moss_client
+    if _maybe_trigger_review(moss_client, agent_id, repo, close_client=owns_moss_client) and owns_moss_client:
+        request.state.gate_owned_moss_client = None
 
     return AgentGateResponse(
         decision=moss_result.get("decision", "Deny"),
