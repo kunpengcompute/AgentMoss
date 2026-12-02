@@ -1,7 +1,7 @@
 {
   "scenario": "boostkit",
   "baseline_repo": "AgentMoss",
-  "baseline_commit": "608fd24d",
-  "baseline_version": "0.17.49",
-  "synced_at": "2026-12-02T03:26:07+00:00"
+  "baseline_commit": "498a60d1",
+  "baseline_version": "0.17.50",
+  "synced_at": "2026-12-02T05:21:32+00:00"
 }
