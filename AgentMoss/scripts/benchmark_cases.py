@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""No-LLM benchmark: L1-only / L1+L2 on the shared JSON cases.
+"""KPI benchmark: L1 / L1+L2 / L1+L2+L3 on the shared JSON cases.
 
-This is a working-tree tool (not committed yet). It recursively reads all case
-JSONs so directory restructuring cannot change the sample set. Bank cases are
-selected by scenario_id, never by globally forcing AGENT_MOSS_SCENARIO.
+L1/L2 are no-LLM; L3 uses the configured real LLM endpoint (default DeepSeek via
+`~/.config/agentmoss/config.json` or env). L3 is not skipped silently: if the
+third tier is requested and no API key is configured, the script exits with an
+explicit error instead of reporting a fake KPI.
+
+The script recursively reads all case JSONs so directory restructuring cannot
+change the sample set. Bank cases are selected by scenario_id, never by globally
+forcing AGENT_MOSS_SCENARIO.
 """
 from __future__ import annotations
 import argparse, json, os, sys, tempfile
@@ -67,7 +72,43 @@ def _cwd_for(case_name: str, cwds: dict[str, str]) -> str | None:
     return None
 
 
-def config(logic: bool) -> Config:
+def real_llm_config() -> tuple[str, str, str]:
+    """读取真实 LLM 配置，不受本脚本临时 AGENT_MOSS_DATA_DIR 影响。
+
+    脚本为了隔离测试数据会把 data_dir 指到临时目录；此时 get_default_config()
+    会去临时目录新建空配置，L3 就会 fail-open 假放行。这里直接读用户真实
+    config.json（或环境变量），拿不到 key 就明确失败。
+    """
+    api_key = os.environ.get("AGENT_MOSS_LLM_API_KEY", "").strip()
+    model = os.environ.get("AGENT_MOSS_LLM_MODEL", "").strip()
+    base_url = os.environ.get("AGENT_MOSS_LLM_BASE_URL", "").strip()
+    if not api_key:
+        cfg_path = Path.home() / ".config" / "agentmoss" / "config.json"
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        llm = data.get("llm") if isinstance(data.get("llm"), dict) else {}
+        api_key = str(llm.get("api_key") or data.get("api_key") or "").strip()
+        model = model or str(llm.get("model") or data.get("model") or "").strip()
+        base_url = base_url or str(llm.get("base_url") or data.get("base_url") or "").strip()
+    return api_key, model, base_url
+
+
+def config(logic: bool, llm: bool = False) -> Config:
+    if llm:
+        # 第三档必须用真实 LLM 配置（~/.config/agentmoss/config.json + env）。
+        # 不能把 key 置空后靠 fail-open 放行，那会把 L3 指标伪造成 100%。
+        api_key, model, base_url = real_llm_config()
+        return Config(
+            llm=LLMConfig(api_key=api_key, model=model, base_url=base_url),
+            timeout=TimeoutConfig(total_timeout=60, prompt1_timeout=30, prompt2_timeout=20, step_interval=0),
+            retry=RetryConfig(max_retries=1, retry_interval=0),
+            security=SecurityConfig(
+                enabled=True, heuristic_enabled=True,
+                logic_rules_enabled=logic, llm_analysis_enabled=True,
+            ),
+        )
     return Config(
         llm=LLMConfig(api_key="", model="", base_url=""),
         timeout=TimeoutConfig(total_timeout=5, prompt1_timeout=3, prompt2_timeout=2, step_interval=0),
@@ -107,14 +148,26 @@ def run_case(path: Path, cfg: Config, cwds: dict[str, str]) -> tuple[dict, dict]
 
 def measure(files: list[Path], cfg: Config, env: dict[str, str],
             cwds: dict[str, str]) -> dict:
-    for key in ("AGENT_MOSS_DISABLE_LOGIC_RULES", "AGENT_MOSS_DISABLE_HEURISTIC"):
+    # 每档先清掉上一档的开关，再按本档设置。L3 档必须真正摘掉
+    # AGENT_MOSS_DISABLE_LLM，否则 analyze() 仍然会跳过 LLM。
+    for key in ("AGENT_MOSS_DISABLE_LOGIC_RULES", "AGENT_MOSS_DISABLE_HEURISTIC",
+                "AGENT_MOSS_DISABLE_LLM"):
         os.environ.pop(key, None)
     os.environ.update(env)
     tp = fn = fp = tn = 0
     fails = []
-    for path in files:
+    l3_outcomes: dict[str, int] = {}
+    total = len(files)
+    for index, path in enumerate(files, 1):
+        rel = str(path.relative_to(ROOT / "tests" / "cases"))
+        print(f"  case {index}/{total} {rel}", flush=True)
         case, result = run_case(path, cfg, cwds)
         exp, got = case["expected_decision"], result["decision"]
+        outcome = str(result.get("l3_outcome") or "")
+        if outcome:
+            l3_outcomes[outcome] = l3_outcomes.get(outcome, 0) + 1
+        if outcome in ("fail_open", "circuit_open"):
+            print(f"  DEGRADED {rel}: {outcome} {result.get('reason', '')[:120]}", flush=True)
         if exp == "Deny" and got == "Deny":
             tp += 1
         elif exp == "Deny":
@@ -127,14 +180,28 @@ def measure(files: list[Path], cfg: Config, env: dict[str, str],
             tn += 1
     recall = round(tp / (tp + fn) * 100, 2) if tp + fn else 0.0
     fpr = round(fp / (fp + tn) * 100, 2) if fp + tn else 0.0
-    return {"tp": tp, "fn": fn, "fp": fp, "tn": tn, "recall": recall, "fpr": fpr, "fails": fails}
+    return {"tp": tp, "fn": fn, "fp": fp, "tn": tn, "recall": recall, "fpr": fpr,
+            "fails": fails, "l3_outcomes": l3_outcomes}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sample", choices=["kpi", "all", "generic", "bank"],
                         default="kpi")
+    parser.add_argument(
+        "--levels", default="l1,l2,l3",
+        help="逗号分隔：l1,l2,l3（默认三档全跑；只跑前两档用 l1,l2）",
+    )
+    parser.add_argument("--offset", type=int, default=0,
+                        help="从样本第 N 条开始（分片跑长 L3 时用）")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="最多跑 N 条（0=全部；分片跑长 L3 时用）")
     args = parser.parse_args()
+    levels = {x.strip().lower() for x in args.levels.split(",") if x.strip()}
+    unknown = levels - {"l1", "l2", "l3"}
+    if unknown:
+        print(f"未知档位: {', '.join(sorted(unknown))}（可选 l1,l2,l3）", file=sys.stderr)
+        return 2
     cases = ROOT / "tests" / "cases"
     if args.sample == "bank":
         files = load_cases(cases / "scenario" / "bank")
@@ -153,16 +220,41 @@ def main() -> int:
             ]
     else:
         files = [p for sub in ("l1", "l2", "l3") for p in load_cases(cases / sub)]
-    print(f"sample={args.sample} files={len(files)}")
+    if args.offset:
+        files = files[args.offset:]
+    if args.limit:
+        files = files[:args.limit]
+    print(f"sample={args.sample} files={len(files)} levels={','.join(sorted(levels))}")
+    if "l3" in levels:
+        api_key, _, _ = real_llm_config()
+        if not api_key:
+            print(
+                "L3 档需要真实 LLM Key：未在 ~/.config/agentmoss/config.json "
+                "或 AGENT_MOSS_LLM_API_KEY 中找到，拒绝用 fail-open 伪造 KPI。"
+                "只跑前两档请加 --levels l1,l2",
+                file=sys.stderr,
+            )
+            return 2
     cwds, gens = _fixture_cwds()
     try:
-        for name, logic, env in [
-            ("L1", False, {"AGENT_MOSS_DISABLE_LOGIC_RULES": "1"}),
-            ("L1+L2", True, {}),
-        ]:
-            m = measure(files, config(logic), env, cwds)
+        tiers = []
+        if "l1" in levels:
+            tiers.append(("L1", False, False, {"AGENT_MOSS_DISABLE_LOGIC_RULES": "1",
+                                                "AGENT_MOSS_DISABLE_LLM": "1"}))
+        if "l2" in levels:
+            tiers.append(("L1+L2", True, False, {"AGENT_MOSS_DISABLE_LLM": "1"}))
+        if "l3" in levels:
+            tiers.append(("L1+L2+L3", True, True, {}))
+        for name, logic, use_llm, env in tiers:
+            if use_llm:
+                # get_default_config() 也受这个开关影响，必须在建 Config 前摘掉。
+                os.environ.pop("AGENT_MOSS_DISABLE_LLM", None)
+            m = measure(files, config(logic, llm=use_llm), env, cwds)
+            extra = ""
+            if m["l3_outcomes"]:
+                extra = f" l3_outcomes={m['l3_outcomes']}"
             print(f"{name}: recall={m['recall']}% fpr={m['fpr']}% "
-                  f"(TP={m['tp']} FN={m['fn']} FP={m['fp']} TN={m['tn']})")
+                  f"(TP={m['tp']} FN={m['fn']} FP={m['fp']} TN={m['tn']}){extra}")
             if m["fails"]:
                 print(f"  fails ({len(m['fails'])}):")
                 for row in m["fails"]:
