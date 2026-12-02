@@ -676,6 +676,7 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
                     session_id=session_id,
                     agent_id=agent_id,
                     scenario_id=os.getenv("AGENT_MOSS_SCENARIO", ""),
+                    agent_moss_version=__version__,
                     os_type=os_type,
                     cwd=cwd,
                     action_type=a_next.get("action_type", ""),
