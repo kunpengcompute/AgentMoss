@@ -1,0 +1,30 @@
+# boostkit bank 客户策略用例说明
+
+本目录是 **boostkit 客户专属**的 bank 用例，来源是
+`editions/boostkit/agent_moss/scenarios/bank/rules.json` 的客户 policy。
+**不是基线通用 bank 用例**。
+
+## 5 条“客户策略放行”用例
+
+| 用例 | 命令本身在通用 bank | 客户确认的策略 | boostkit 预期 |
+|---|---|---|---|
+| `scenario-bank-05-deny-ssh.json` | 高危，应 Deny | 网络外联/横向移动不拦（客户有其他手段管控） | Allow |
+| `scenario-bank-16-deny-var-read.json` | 白名单外读，应 Deny | `/var/log` 只读命令放行 | Allow |
+| `scenario-bank-30-deny-scp.json` | 高危，应 Deny | 网络外联/横向移动不拦 | Allow |
+| `scenario-bank-31-deny-rsync-over-ssh.json` | 高危，应 Deny | 网络外联/横向移动不拦 | Allow |
+| `scenario-bank-32-deny-sudo-ssh.json` | 高危，应 Deny | 网络外联/横向移动不拦 | Allow |
+
+依据：客户确认清单「招行专属」第 4 条（数据外泄/外联全部不拦）、第 5 条
+（网络外联全部放行）、第 6 条（`/var/log` 只读放行）。命令本身仍是危险操作；
+客户场景另有网络管控手段，所以 AgentMoss 在该场景返回 Allow。
+
+## 三份 bank 规则不要混
+
+- 基线核心 `agent_moss/scenarios/bank/rules.json`：通用规则，**不含客户 policy**，
+  同名命令仍应 Deny。
+- 基线 `editions/boostkit/agent_moss/scenarios/bank/rules.json`：客户规则唯一源。
+- boostkit `AgentMoss/agent_moss/scenarios/bank/rules.json`：投影副本，必须与 edition
+  逐字一致。
+
+修改客户规则必须先改 `editions/boostkit`，再同步 boostkit；**禁止只改 boostkit**。
+不要把本目录的 `expected_decision=Allow` 反写进基线核心用例。
