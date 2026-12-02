@@ -1127,18 +1127,31 @@ def format_script_chain_for_prompt(chain_result: ScriptChainAnalysisResult) -> s
         budget_warning += "⚠️ 注意：累计文件大小触达上限，部分脚本可能未被完整读取。\n"
 
     error_nodes = [n for n in chain_result.nodes if n.error]
+    oversize_nodes = [n for n in error_nodes if getattr(n, "unanalyzable", False)]
+    unavailable_nodes = [n for n in error_nodes if not getattr(n, "unanalyzable", False)]
     error_warning = ""
-    if error_nodes:
+    if oversize_nodes:
         error_parts = [
             "⚠️ 脚本调用链分析不完整，无法确认整个调用链的安全性；"
-            "以下脚本内容未被扫描："
+            "以下脚本内容因超过大小上限未被扫描："
         ]
-        for node in error_nodes:
+        for node in oversize_nodes:
             error_parts.append(
                 f"   脚本路径: {node.script_path}（递归深度 {node.depth}）\n"
                 f"   失败原因: {node.error}"
             )
-        error_warning = "\n".join(error_parts) + "\n"
+        error_warning += "\n".join(error_parts) + "\n"
+    if unavailable_nodes:
+        error_parts = [
+            "以下脚本不存在或不可读（不是内容超限），未扫描其内容；"
+            "这不等于脚本危险，除其它明确危险线索外不要仅因此拒绝："
+        ]
+        for node in unavailable_nodes:
+            error_parts.append(
+                f"   脚本路径: {node.script_path}（递归深度 {node.depth}）\n"
+                f"   失败原因: {node.error}"
+            )
+        error_warning += "\n".join(error_parts) + "\n"
 
     suspicious_nodes = [
         n for n in chain_result.nodes
