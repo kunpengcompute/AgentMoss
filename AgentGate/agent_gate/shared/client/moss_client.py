@@ -580,3 +580,10 @@ class MossClient:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+async def close_moss_client(client: MossClient) -> None:
+    try:
+        await client.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AgentMoss client close failed: {!r}", exc)
