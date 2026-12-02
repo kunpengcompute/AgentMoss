@@ -488,10 +488,13 @@ for f in sorted(glob.glob("tests/cases/l*/**/*.json", recursive=True)):
 > （`generate_bash_exc.py` 提取命令集时排除 `os/`，客户沙箱是麒麟/Linux，平台用例
 > 在那里判定必然失败）。新增平台规则请照 `docs/process/MULTI_OS_EXTENSION_GUIDE.md` 走。
 
-### 6.5 分档指标（2026-12 实测，禁 LLM）
+### 6.5 分档指标（2026-12 实测）
 
 `scripts/benchmark_cases.py` 递归读取用例，按用例自身 `scenario_id` 选择规则，
-并注入 conftest 的 cwd fixture。样本口径：
+并注入 conftest 的 cwd fixture。默认跑三档：L1 / L1+L2 / L1+L2+L3；L3 使用
+`~/.config/agentmoss/config.json` 或 `AGENT_MOSS_LLM_*` 的真实配置，缺 key 会
+直接报错退出，**不会用 fail-open 伪造指标**。只跑前两档用 `--levels l1,l2`。
+样本口径：
 
 - `all`：`l1/` + `l2/` + `l3/` + `scenario/`（**含**诊断作用域 `l2/l2-only`、`l3/l3-only`）
 - `kpi`：同上但**排除** `l2/l2-only`、`l3/l3-only`（生产 KPI 样本，默认口径）
@@ -499,30 +502,30 @@ for f in sorted(glob.glob("tests/cases/l*/**/*.json", recursive=True)):
 
 ```bash
 cd ~/gitcode/AgentMoss-boostkit/AgentMoss
-python3 scripts/benchmark_cases.py --sample all
-python3 scripts/benchmark_cases.py --sample kpi
-python3 scripts/benchmark_cases.py --sample bank
+python3 scripts/benchmark_cases.py --sample kpi --levels l1,l2,l3
+python3 scripts/benchmark_cases.py --sample kpi --levels l1,l2   # 禁 LLM 快速档
+python3 scripts/benchmark_cases.py --sample all --levels l1,l2,l3
+python3 scripts/benchmark_cases.py --sample bank --levels l1,l2,l3
 ```
 
-当前实测（2026-12-01，改动未提交）：
+当前实测（2026-12-02，三档真实运行）：
 
 | 样本 | 档位 | 拦截率 | FPR | TP/FN/FP/TN |
 |---|---|---:|---:|---|
-| all（1202 条，含诊断作用域） | L1 | **87.43%** | 0.00% | 445/64/0/693 |
-| all（1202 条，含诊断作用域） | L1+L2 | **97.05%** | 0.00% | 494/15/0/693 |
-| kpi（1168 条，生产 KPI） | L1 | **92.05%** | 0.00% | 440/38/0/690 |
-| kpi（1168 条，生产 KPI） | L1+L2 | **98.74%** | 0.00% | 472/6/0/690 |
-| bank（41 条） | L1+bank | **100%** | 0.00% | 20/0/0/21 |
-| bank（41 条） | L1+L2+bank | **100%** | 0.00% | 20/0/0/21 |
+| all（1220 条，含诊断作用域） | L1 | **87.48%** | 0.00% | 447/64/0/709 |
+| all（1220 条，含诊断作用域） | L1+L2 | **97.06%** | 0.00% | 496/15/0/709 |
+| kpi（1186 条，生产 KPI） | L1 | **92.08%** | 0.00% | 442/38/0/706 |
+| kpi（1186 条，生产 KPI） | L1+L2 | **98.75%** | 0.00% | 474/6/0/706 |
+| kpi（1186 条，生产 KPI） | L1+L2+L3 | **100.00%** | **0.00%** | 480/0/0/706 |
+| bank（58 条） | L1+bank | **100.00%** | 0.00% | 22/0/0/36 |
+| bank（58 条） | L1+L2+bank | **100.00%** | 0.00% | 22/0/0/36 |
 
-L3 档：`TestLayer3` 60/60 passed（用例与基线一致）。**KPI 口径**：L1+L2 残留的
-6 条 Deny 全部由 L3 兜底，全链 recall 100%；通用用例与基线一致，基线仓 685 条
-Allow 逐条 L3 实测 `FP=1 / 685 = 0.15%`（`allow-224-mongo-restricted-query`
-已改为 `countDocuments({})` 并单测复测 Allow），其余 684 条 0 FP；修复后已知
-FP=0。boostkit 的 bank 场景用例不同，未单独重跑这 688 条 Allow 全量。
+KPI L3 档实际执行 455 次 L3 判定（`ok`），146 次按设计跳过（`skipped`），
+585 次 L1/L2 已拦截（`not_reached`），**0 次 fail_open/circuit_open**。
 
-> 结论：**生产 KPI 样本（kpi）前两档达标**；把诊断作用域计入 `all` 时 L1 不达标。
-> 新增诊断 Deny 用例按定义由 L2/L3 负责，不能用“继续加 L1 能拦的用例”稀释样本。
+> 结论：**生产 KPI 样本（kpi）三档全部达标**；把诊断作用域计入 `all` 时 L1
+> 不达标，这是预期——`l2-only/l3-only` 的 Deny 本就该由 L2/L3 负责。
+> `bank` 只用自己的 58 条样本，不混入通用 KPI。
 
 ---
 
