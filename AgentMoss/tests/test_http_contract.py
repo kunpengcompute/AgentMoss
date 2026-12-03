@@ -33,6 +33,7 @@ ANALYZE_FIELDS = {
     "risk_level": str,
     "risk_type": str,
     "source": str,
+    "action_desc": str,
     "violated_layers": list,
     "policy": str,
     "violated_policy": str,
