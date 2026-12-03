@@ -1506,7 +1506,11 @@ function render_scenarios() {
       const catEnabled = catData.category_enabled !== false;
       const expanded = expandedCats.has(`scenarios-${scenarioId}-${catName}`);
       const enCount = catEnabled ? rules.filter(r => r.enabled).length : 0;
-      const policyRules = rules.filter(r => disabledTypes.includes(r.risk_type));
+      // 只统计「会真正命中」的规则：类别启用 + 单条启用 + 非历史已移除。
+      // 未启用/已移除的规则不会触发，不应计入“客户策略放行 N”。
+      const policyRules = catEnabled
+        ? rules.filter(r => r.enabled && !r.source_removed && disabledTypes.includes(r.risk_type))
+        : [];
       const policyTypes = [...new Set(policyRules.map(r => r.risk_type))];
       html += `<div class="ag-cat-header" onclick="toggleExpand('scenarios-${scenarioId}-${catName}')">
         <div class="ag-cat-name">${escapeHtml(AGENT_CATEGORY_NAMES[catName] || catName)} <span class="ag-cat-count">${enCount}/${rules.length} ${t('启用', 'enabled')}</span>${policyRules.length ? `<span class="ag-badge ag-badge-policy" style="margin-left:6px">${t('客户策略放行', 'Policy allows')} ${policyRules.length}</span>` : ''}</div>
@@ -1531,7 +1535,9 @@ function render_scenarios() {
 function renderScenarioRuleItem(scenarioId, catName, r) {
   const patternDisplay = r.value || r.pattern || r.keyword || r.path || r.id || JSON.stringify(r).slice(0, 60);
   const reasonDisplay = r.reason || r.desc || r.lang || '';
-  const policyDisabled = (state.scenarioRules?.policies?.[scenarioId]?.disabled_risk_types || []).includes(r.risk_type);
+  const catEnabled = state.scenarioRules?.scenarios?.[scenarioId]?.[catName]?.category_enabled !== false;
+  const policyDisabled = catEnabled && r.enabled && !r.source_removed
+    && (state.scenarioRules?.policies?.[scenarioId]?.disabled_risk_types || []).includes(r.risk_type);
   const tagLine = (r.builtin !== false ? `<span class="ag-badge ag-badge-builtin" title="${t('源码内置规则', 'Built-in source rule')}">${t('内置', 'Built-in')}</span>` : `<span class="ag-badge ag-badge-custom">${t('自定义', 'Custom')}</span>`)
     + (r.source_removed ? `<span class="ag-badge ag-badge-removed" title="${t('此规则已从默认规则集移除，仅作历史保留', 'This rule was removed from the default set and is kept as history')}">${t('已移除', 'Removed')}</span>` : '')
     + (policyDisabled ? `<span class="ag-badge ag-badge-policy" title="${t('该规则仍会命中，但本场景 policy 的 disabled_risk_types 会在最终判定放行（最终 Allow）', 'This rule still matches, but the scenario policy disabled_risk_types overrides the final decision to Allow')}">${t('客户策略放行', 'Customer policy allows')}</span>` : '')
