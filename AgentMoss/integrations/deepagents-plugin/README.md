@@ -6,7 +6,7 @@
 
 ## 安装
 
-先按[项目快速开始](../../../README.md#快速开始)启动 AgentMoss 和 AgentGate，并确认一次分析请求可以成功返回。在 Deep Agents 应用所在的机器上，从本仓库根目录执行以下命令。插件要求 Python 3.11 及以上，以下插件要求 Python 3.11 及以上，示例使用 Linux、uv 和 Python 3.12。
+先按[项目快速开始](../../../README.md#快速开始)启动 AgentMoss 和 AgentGate，并确认一次分析请求可以成功返回。插件要求 Python 3.11 及以上。在 Deep Agents 应用所在的机器上，从本仓库根目录执行以下命令。示例使用 Linux、`uv` 和 Python 3.12。
 
 ```bash
 uv venv --python 3.12 .venv-deepagents

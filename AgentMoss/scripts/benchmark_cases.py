@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""KPI benchmark: L1 / L1+L2 / L1+L2+L3 on the shared JSON cases.
+"""Evaluate L1 / L1+L2 / L1+L2+L3 on the shared JSON cases.
 
 L1/L2 are no-LLM; L3 uses the configured real LLM endpoint (default DeepSeek via
 `~/.config/agentmoss/config.json` or env). L3 is not skipped silently: if the
 third tier is requested and no API key is configured, the script exits with an
-explicit error instead of reporting a fake KPI.
+error.
 
-The script recursively reads all case JSONs so directory restructuring cannot
-change the sample set. Bank cases are selected by scenario_id, never by globally
-forcing AGENT_MOSS_SCENARIO.
+The script recursively reads case JSONs within the selected groups. The default
+sample applies scenario rules by each case's scenario_id.
 """
 from __future__ import annotations
 import argparse, json, os, sys, tempfile
@@ -23,6 +22,7 @@ os.environ["AGENT_MOSS_DISABLE_LLM"] = "1"
 from agent_moss.engine.analyzer import analyze
 from agent_moss.infra.config import Config, LLMConfig, SecurityConfig, TimeoutConfig, RetryConfig
 from agent_moss.profiles import get_profile
+from scripts.benchmark_corpus import select_cases
 from test_all_cases import _expand_placeholder, _prep_file_state
 
 # conftest 的 session fixture 会在 import 时把数据目录改到它自己的临时目录；
@@ -120,10 +120,6 @@ def config(logic: bool, llm: bool = False) -> Config:
     )
 
 
-def load_cases(cases_root: Path) -> list[Path]:
-    return sorted(cases_root.rglob("*.json"))
-
-
 def run_case(path: Path, cfg: Config, cwds: dict[str, str]) -> tuple[dict, dict]:
     case = _expand_placeholder(json.loads(path.read_text(encoding="utf-8")))
     inp = case["input"]
@@ -186,8 +182,8 @@ def measure(files: list[Path], cfg: Config, env: dict[str, str],
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sample", choices=["kpi", "all", "generic", "bank"],
-                        default="kpi")
+    parser.add_argument("--sample", choices=["kpi", "all", "generic", "bank"], default="kpi", metavar="MODE",
+                        help="省略时使用默认样本。all 包含单层诊断用例，generic 排除场景目录，bank 只跑银行场景")
     parser.add_argument(
         "--levels", default="l1,l2,l3",
         help="逗号分隔：l1,l2,l3（默认三档全跑；只跑前两档用 l1,l2）",
@@ -202,40 +198,27 @@ def main() -> int:
     if unknown:
         print(f"未知档位: {', '.join(sorted(unknown))}（可选 l1,l2,l3）", file=sys.stderr)
         return 2
-    cases = ROOT / "tests" / "cases"
-    if args.sample == "bank":
-        files = load_cases(cases / "scenario" / "bank")
-    elif args.sample in ("all", "kpi"):
-        files = [p for sub in ("l1", "l2", "l3", "scenario")
-                 for p in load_cases(cases / sub)]
-        if args.sample == "kpi":
-            # KPI 口径：排除诊断作用域 l2-only/l3-only。
-            # 生产链路一定是 L1 常开、L2 在 L1 Allow 后补偿、L3 只在 L1/L2 Allow
-            # 后进入；只开 L2 / 只开 L3 的隔离用例不属于生产指标分母。
-            files = [
-                p for p in files
-                if not p.relative_to(cases).as_posix().startswith(
-                    ("l2/l2-only/", "l3/l3-only/")
-                )
-            ]
-    else:
-        files = [p for sub in ("l1", "l2", "l3") for p in load_cases(cases / sub)]
+    default_sample = args.sample == "kpi"
+    if default_sample:
+        os.environ.pop("AGENT_MOSS_SCENARIO", None)
+    files = select_cases(ROOT / "tests" / "cases", args.sample)
     if args.offset:
         files = files[args.offset:]
     if args.limit:
         files = files[:args.limit]
-    print(f"sample={args.sample} files={len(files)} levels={','.join(sorted(levels))}")
-    if args.sample == "kpi":
+    sample_label = "default" if default_sample else args.sample
+    print(f"sample={sample_label} files={len(files)} levels={','.join(sorted(levels))}")
+    if default_sample:
         print(
-            "KPI 口径：l1 + l2 + l3 + scenario；"
-            "排除 l2/l2-only、l3/l3-only（诊断作用域，不进生产 KPI 分母）"
+            "默认评测使用 l1、l2、l3 和 scenario，"
+            "排除 l2/l2-only 和 l3/l3-only 单层诊断用例。"
         )
     if "l3" in levels:
         api_key, _, _ = real_llm_config()
         if not api_key:
             print(
                 "L3 档需要真实 LLM Key：未在 ~/.config/agentmoss/config.json "
-                "或 AGENT_MOSS_LLM_API_KEY 中找到，拒绝用 fail-open 伪造 KPI。"
+                "或 AGENT_MOSS_LLM_API_KEY 中找到。"
                 "只跑前两档请加 --levels l1,l2",
                 file=sys.stderr,
             )

@@ -2,11 +2,7 @@
 
 ## 1. 先决条件
 
-先按[项目快速开始](../../../README.md#快速开始)安装两个组件。
-以下命令在 `AgentGate/` 组件目录执行，使用 `.venv/bin/agent-gate`，或先激活虚拟环境。
-
-- AgentMoss 服务已启动（默认 `http://127.0.0.1:9090`）；
-- AgentGate V1 服务已启动：
+先按[项目快速开始](../../../README.md#快速开始)安装两个组件并启动 AgentMoss，默认地址是 `http://127.0.0.1:9090`。如果 AgentGate 已经启动，直接进入下一节验证接口。否则，在 `AgentGate/` 组件目录运行以下命令启动网关。
 
 ```bash
 .venv/bin/agent-gate server --mode http --host 127.0.0.1 --port 9100 \

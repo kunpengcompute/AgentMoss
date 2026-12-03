@@ -1,24 +1,15 @@
-# boostkit Console 定制范围
+# 控制台中的 Agent 和场景规则
 
-本文件说明 boostkit 交付包的 agent / scenario 范围配置。
+AgentMoss 可以按 Agent 或部署场景加载附加规则。控制台的「场景定制」页显示已启用且有规则配置的场景。
 
-## 两个概念，别混
+## 规则范围与场景启用
 
 | 配置 | 作用 |
 |---|---|
-| `agent_moss/edition_scope.json` | **白名单**：最多允许加载哪些 agent / scenario；超出范围直接拒绝 |
-| `AGENT_MOSS_SCENARIO` 环境变量 | **实际启用**哪些场景；只在这里列出的才加载 |
+| `agent_moss/edition_scope.json` | 指定允许加载和编辑的 Agent 与场景规则 |
+| `AGENT_MOSS_SCENARIO` | 指定这次部署默认启用的场景，多个名称用逗号分隔 |
 
-引擎按下式取交集：
-
-```text
-实际加载的场景 = AGENT_MOSS_SCENARIO 中列出的 ∩ edition_scope.json 允许的
-```
-
-所以 scope 里列了 `cloud`、`endpoint` **不等于**它们会生效——没在
-`AGENT_MOSS_SCENARIO` 里出现就不会加载。
-
-## 交付包里的默认 scope
+## 仓库默认允许的规则范围
 
 ```json
 {
@@ -27,12 +18,11 @@
 }
 ```
 
-保留三个场景是为了**同一个包适配不同部署形态**：客户按实际环境设置
-`AGENT_MOSS_SCENARIO` 即可，不需要再改 scope 文件。
+仓库为 `bank` 提供预置规则，为 `cloud` 和 `endpoint` 提供可编辑的场景。按部署需要设置 `AGENT_MOSS_SCENARIO`，启用的名称须在上面的允许范围内。
 
-## L1-only 部署（沙箱形态）
+## 启用场景规则的示例
 
-场景：只用 `bank`，不启用 cloud / endpoint。
+例如，只启用 L1 检测和 `bank` 场景。
 
 ```bash
 export AGENT_MOSS_SCENARIO=bank
@@ -42,25 +32,15 @@ export AGENT_MOSS_DISABLE_LOGIC_RULES=1      # 关 L2
 
 Console 的「场景定制」页只显示 `bank`。
 
-## 全能力部署（本体形态）
+需要叠加多组场景规则时，可按以下示例设置环境变量。
 
-场景：`bank` 必选，再按部署形态叠加 `cloud`（云侧）或 `endpoint`（端侧）。
-
-| 部署形态 | 环境变量 |
+| 场景组合 | 环境变量 |
 |---|---|
-| 云侧 | `AGENT_MOSS_SCENARIO=bank,cloud` |
-| 端侧 | `AGENT_MOSS_SCENARIO=bank,endpoint` |
+| `bank` 和 `cloud` | `AGENT_MOSS_SCENARIO=bank,cloud` |
+| `bank` 和 `endpoint` | `AGENT_MOSS_SCENARIO=bank,endpoint` |
 
-Console 会显示 `bank` 和对应形态的场景（`cloud` 或 `endpoint`）。
-
-> 从 0.17.43 起，`edition_scope.json` 同时控制引擎加载与 Console 展示：
-> 只显示 scope 允许的 agent / scenario，不需要再手改
-> `agent_moss_runtime.json` 删除其他分区。范围外的增删改接口返回 404。
-
-## 切换部署形态时
-
-只改 `AGENT_MOSS_SCENARIO` 并重启，**不需要**改 `edition_scope.json`。
+要在允许范围内切换场景，更新 `AGENT_MOSS_SCENARIO` 并重启 AgentMoss。控制台编辑未纳入允许范围的规则时会收到 HTTP 404。
 
 ## 启动命令
 
-见同目录 [`启动命令与环境变量.md`](启动命令与环境变量.md)。
+见[启动命令与环境变量](启动命令与环境变量.md)。
