@@ -121,6 +121,15 @@ def test_recent_table_shows_reason_column():
     assert "escapeHtml(r.reason" in DASHBOARD_HTML
 
 
+def test_builtin_column_widths_are_code_defaults():
+    """客户当前调好的列宽已固化为代码级默认值（新浏览器/新部署直接使用）。"""
+    assert (
+        "const DEFAULT_COL_WIDTHS = [0, 82, 94, 163, 178, 374, 73, 73, 166, 351, 66, 101];"
+        in DASHBOARD_HTML
+    )
+    assert "DEFAULT_COL_WIDTHS[i] || th.offsetWidth" in DASHBOARD_HTML
+
+
 def test_detail_modal_is_wired_up():
     """单条记录详情：入口、抽屉、完整字段和原始 moss_response 都要存在。"""
     for element_id in (
