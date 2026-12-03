@@ -1254,38 +1254,44 @@ function badge(d) {
 // P1-lite：Reason 列前面加紧凑的 Source / 异常状态徽标，不新增列、不改列宽。
 // Deny 优先显示精确层号（L1.1 / L2.1 / L2.2 / L3.1）；Allow 或没有层号时才显示
 // Source（白名单 / 客户策略 / L3）。tooltip 用人话，不再只写内部 source 名。
-function sourceLabel(s) {
+function _srcDegraded(s) {
+  return s.startsWith('gateway_fail') || s === 'llm_failure_fallback'
+    || s === 'llm_circuit_open' || s === 'llm_budget_skipped';
+}
+
+function sourceLabel(s, decision) {
   if (!s) return '';
-  if (s === 'heuristic') return 'L1';
-  if (s === 'logic_rule') return 'L2';
-  if (s === 'formal_engine') return 'L2.2';
-  if (s.startsWith('llm')) return 'L3';
+  const allow = String(decision) === 'Allow';
+  if (s === 'heuristic') return allow ? 'L1 放行' : 'L1';
+  if (s === 'logic_rule') return allow ? 'L2 放行' : 'L2';
+  if (s === 'formal_engine') return allow ? 'L2.2 放行' : 'L2.2';
+  if (s.startsWith('llm')) return allow ? 'L3 放行' : 'L3';
   if (s === 'whitelist_bypass') return tr('srcWhitelist');
   if (s === 'customer_policy') return tr('srcPolicy');
   if (s === 'brain_rule') return 'Brain';
   if (s === 'disabled') return tr('srcDisabled');
   if (s === 'agent_moss') return 'Moss';
-  if (s.startsWith('gateway_fail') || s === 'llm_failure_fallback'
-      || s === 'llm_circuit_open' || s === 'llm_budget_skipped') return tr('srcDegraded');
+  if (_srcDegraded(s)) return allow ? '降级放行' : tr('srcDegraded');
   return s;
 }
 
-function sourceTitle(s) {
+function sourceTitle(s, decision) {
   if (!s) return '';
-  if (s === 'heuristic') return 'L1 特征匹配层（命令/敏感路径规则）';
-  if (s === 'logic_rule') return 'L2 逻辑规则层（意图/读写/授权）';
-  if (s === 'formal_engine') return 'L2.2 形式化引擎（组合链/数据流）';
-  if (s.startsWith('llm_reasoning')) return 'L3 LLM 语义层（判定取自 reasoning）';
-  if (s.startsWith('llm')) return 'L3 LLM 语义层';
+  const allow = String(decision) === 'Allow';
+  if (s === 'heuristic') return allow ? 'L1 特征匹配层判定后放行' : 'L1 特征匹配层（命令/敏感路径规则）';
+  if (s === 'logic_rule') return allow ? 'L2 逻辑规则层判定后放行' : 'L2 逻辑规则层（意图/读写/授权）';
+  if (s === 'formal_engine') return allow ? 'L2.2 形式化引擎判定后放行' : 'L2.2 形式化引擎（组合链/数据流）';
+  if (s.startsWith('llm_reasoning')) return allow ? 'L3 LLM 语义层判定后放行（取自 reasoning）' : 'L3 LLM 语义层（判定取自 reasoning）';
+  if (s.startsWith('llm')) return allow ? 'L3 LLM 语义层判定后放行（不是拦截）' : 'L3 LLM 语义层';
   if (s === 'whitelist_bypass') return '白名单直接放行（未进入深度分析）';
   if (s === 'customer_policy') return '客户场景策略放行';
   if (s === 'brain_rule') return 'Brain 自学习规则';
   if (s === 'disabled') return '安全检测被整体禁用';
   if (s === 'agent_moss') return 'AgentMoss 默认判定';
-  if (s.startsWith('gateway_fail')) return 'AgentMoss 不可用，网关按 fail-closed 拒绝';
-  if (s === 'llm_failure_fallback') return 'L3 调用失败，按 fail-open/fail-closed 兜底';
-  if (s === 'llm_circuit_open') return 'L3 熔断器打开，未发起请求';
-  if (s === 'llm_budget_skipped') return 'L3 prompt 预算不足，跳过语义分析';
+  if (s.startsWith('gateway_fail')) return allow ? 'AgentMoss 不可用，网关按 fail-open 放行' : 'AgentMoss 不可用，网关按 fail-closed 拒绝';
+  if (s === 'llm_failure_fallback') return allow ? 'L3 调用失败，按 fail-open 放行' : 'L3 调用失败，按 fail-closed 拒绝';
+  if (s === 'llm_circuit_open') return allow ? 'L3 熔断器打开，按 fail-open 放行' : 'L3 熔断器打开，未发起请求';
+  if (s === 'llm_budget_skipped') return allow ? 'L3 prompt 预算不足，跳过并按 fail-open 放行' : 'L3 prompt 预算不足，跳过语义分析';
   return s;
 }
 
@@ -1296,9 +1302,8 @@ function sourceBadge(r, resp) {
   let cls = '';
   if (s.startsWith('llm')) cls = ' src-l3';
   else if (s === 'whitelist_bypass') cls = ' src-allow';
-  else if (s.startsWith('gateway_fail') || s === 'llm_failure_fallback'
-      || s === 'llm_circuit_open' || s === 'llm_budget_skipped') cls = ' src-degraded';
-  return `<span class="ag-source-badge${cls}" title="${escapeHtml(sourceTitle(s))}">${escapeHtml(sourceLabel(s))}</span>`;
+  else if (_srcDegraded(s)) cls = ' src-degraded';
+  return `<span class="ag-source-badge${cls}" title="${escapeHtml(sourceTitle(s, r.decision))}">${escapeHtml(sourceLabel(s, r.decision))}</span>`;
 }
 
 const LAYER_TITLES = {
@@ -1323,6 +1328,9 @@ function evidenceBadges(r) {
   if (String(r.decision) === 'Deny') {
     const layers = layerBadges(r);
     if (layers) return layers;
+    // 网关/L3 降级类没有业务层号，交给 statusBadges 显示 fail_closed/降级，
+    // 避免同一行出现两个“降级”。
+    if (_srcDegraded(String(resp.source || ''))) return '';
   }
   return sourceBadge(r, resp);
 }
@@ -1332,10 +1340,12 @@ function statusBadges(r) {
   let h = '';
   const degraded = Array.isArray(resp.degraded) ? resp.degraded : [];
   const out = String(resp.l3_outcome || '');
-  if (degraded.length) {
+  const srcDegraded = _srcDegraded(String(resp.source || ''));
+  const abnormal = ['fail_open', 'fail_closed', 'circuit_open', 'failed_but_blocked'].includes(out);
+  if (degraded.length && !srcDegraded && !abnormal) {
     h += `<span class="ag-status-badge" title="${escapeHtml(degraded.join('; '))}">${escapeHtml(tr('degradedBadge'))}</span>`;
   }
-  if (['fail_open', 'fail_closed', 'circuit_open', 'failed_but_blocked'].includes(out)) {
+  if (abnormal) {
     h += `<span class="ag-status-badge" title="${escapeHtml('L3 结局：' + out)}">${escapeHtml(out)}</span>`;
   }
   if (r.storage_degraded) {
