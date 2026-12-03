@@ -411,6 +411,12 @@ tr:hover { background:#F5F5F7; }
 .badge-medium { background:rgba(255,149,0,.12); color:var(--yellow); }
 .badge-high { background:rgba(255,149,0,.12); color:var(--orange); }
 .badge-critical { background:rgba(255,59,48,.12); color:var(--red); }
+.ag-source-badge { display:inline-block; margin-left:4px; padding:1px 6px; border-radius:8px; font-size:10px; font-weight:600; background:#F5F5F7; color:var(--muted); border:1px solid var(--border); cursor:help; }
+.ag-source-badge.src-l3 { background:rgba(0,122,255,.08); color:var(--accent); border-color:rgba(0,122,255,.2); }
+.ag-source-badge.src-allow { background:rgba(52,199,89,.10); color:var(--green); border-color:rgba(52,199,89,.2); }
+.ag-source-badge.src-degraded { background:rgba(255,149,0,.12); color:var(--orange); border-color:rgba(255,149,0,.25); }
+.ag-status-badge { display:inline-block; margin-left:4px; padding:1px 6px; border-radius:8px; font-size:10px; font-weight:600; background:rgba(255,149,0,.12); color:var(--orange); border:1px solid rgba(255,149,0,.25); cursor:help; }
+.ag-status-badge.ask { background:rgba(64,158,255,.12); color:#409eff; border-color:rgba(64,158,255,.25); }
 .agents { padding:0 24px 20px; }
 .agent-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:12px; margin-top:8px; }
 .agent-card { background:var(--card-bg); border:1px solid var(--border); border-radius:10px; padding:14px; }
@@ -881,6 +887,12 @@ const I18N = {
   detailCopied: ['Detail JSON copied', '详情 JSON 已复制'],
   detailNoData: ['(none)', '（无）'],
   cwd: ['CWD', '工作目录'],
+  srcWhitelist: ['Whitelist', '白名单'],
+  srcPolicy: ['Policy', '客户策略'],
+  srcDisabled: ['L3 off', 'L3已关'],
+  srcDegraded: ['Degraded', '降级'],
+  degradedBadge: ['Degraded', '降级'],
+  storageDegradedBadge: ['Storage degraded', '存储降级'],
   roleLISTEN: ['Foothold', '开据点'],
   roleEXEC: ['Remote Exec', '拿遥控器'],
   roleSCAN: ['Recon', '探路'],
@@ -1239,6 +1251,55 @@ function badge(d) {
   return `<span class="badge ${map[d]||''}">${escapeHtml(label)}</span>`;
 }
 
+// P1-lite：Reason 列前面加紧凑的 Source / 异常状态徽标，不新增列、不改列宽。
+function sourceLabel(s) {
+  if (!s) return '';
+  if (s === 'heuristic') return 'L1';
+  if (s === 'logic_rule') return 'L2';
+  if (s === 'formal_engine') return 'L2.2';
+  if (s.startsWith('llm')) return 'L3';
+  if (s === 'whitelist_bypass') return tr('srcWhitelist');
+  if (s === 'customer_policy') return tr('srcPolicy');
+  if (s === 'brain_rule') return 'Brain';
+  if (s === 'disabled') return tr('srcDisabled');
+  if (s === 'agent_moss') return 'Moss';
+  if (s.startsWith('gateway_fail') || s === 'llm_failure_fallback'
+      || s === 'llm_circuit_open' || s === 'llm_budget_skipped') return tr('srcDegraded');
+  return s;
+}
+
+function sourceBadge(r) {
+  const resp = parseMossResponse(r);
+  const s = String(resp.source || '');
+  if (!s) return '';
+  let cls = '';
+  if (s.startsWith('llm')) cls = ' src-l3';
+  else if (s === 'whitelist_bypass') cls = ' src-allow';
+  else if (s.startsWith('gateway_fail') || s === 'llm_failure_fallback'
+      || s === 'llm_circuit_open' || s === 'llm_budget_skipped') cls = ' src-degraded';
+  return `<span class="ag-source-badge${cls}" title="${escapeHtml(s)}">${escapeHtml(sourceLabel(s))}</span>`;
+}
+
+function statusBadges(r) {
+  const resp = parseMossResponse(r);
+  let h = '';
+  const degraded = Array.isArray(resp.degraded) ? resp.degraded : [];
+  const out = String(resp.l3_outcome || '');
+  if (degraded.length) {
+    h += `<span class="ag-status-badge" title="${escapeHtml(degraded.join('; '))}">${escapeHtml(tr('degradedBadge'))}</span>`;
+  }
+  if (['fail_open', 'fail_closed', 'circuit_open', 'failed_but_blocked'].includes(out)) {
+    h += `<span class="ag-status-badge" title="${escapeHtml(out)}">${escapeHtml(out)}</span>`;
+  }
+  if (r.storage_degraded) {
+    h += `<span class="ag-status-badge" title="${escapeHtml(tr('storageDegradedBadge'))}">${escapeHtml(tr('storageDegradedBadge'))}</span>`;
+  }
+  if (resp.ask_recommended) {
+    h += `<span class="ag-status-badge ask" title="${escapeHtml(resp.ask_reason || '')}">Ask</span>`;
+  }
+  return h;
+}
+
 // ==================== 存储超限横幅 + 清理（与 TS 版同构）====================
 let _storageVisible = false;
 function _fmtMB(n){ return (n / 1048576).toFixed(1); }
@@ -1395,7 +1456,7 @@ function updateRecent(data, force) {
       <td>${badge(r.decision)}</td>
       <td>${r.risk_level ? badge(r.risk_level) : '-'}</td>
       <td style="font-size:12px;color:var(--muted)">${r.analysis_duration_ms||0}ms</td>
-      <td class="reason-cell" title="${escapeHtml(r.reason||'')}">${escapeHtml(r.reason||'-')}</td>
+      <td class="reason-cell" title="${escapeHtml(r.reason||'')}">${sourceBadge(r)}${statusBadges(r)}${escapeHtml(r.reason||'-')}</td>
       <td><a href="#" class="ag-detail-link" data-detail="${idx}">${escapeHtml(tr('detail'))}</a></td>
       <td>${parseChainGraphFromRow(r) ? `<button class="ag-chain-btn" data-chain="${idx}">${escapeHtml(tr('viewChain'))}</button>` : ''}</td>
     </tr>

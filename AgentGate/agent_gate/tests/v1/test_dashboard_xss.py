@@ -60,6 +60,14 @@ def test_detail_values_and_raw_json_are_escaped():
     assert "escapeHtml(JSON.stringify(d.moss_response" in script
 
 
+def test_source_and_status_badges_are_escaped():
+    """source / degraded / ask_reason 也是不可信输入，徽标内容必须转义。"""
+    script = _script_block()
+    assert "escapeHtml(sourceLabel(s))" in script
+    assert "escapeHtml(degraded.join" in script
+    assert "escapeHtml(resp.ask_reason" in script
+
+
 # ----------------------------------------------------------------------
 # 安全响应头
 # ----------------------------------------------------------------------
