@@ -1252,6 +1252,8 @@ function badge(d) {
 }
 
 // P1-lite：Reason 列前面加紧凑的 Source / 异常状态徽标，不新增列、不改列宽。
+// Deny 优先显示精确层号（L1.1 / L2.1 / L2.2 / L3.1）；Allow 或没有层号时才显示
+// Source（白名单 / 客户策略 / L3）。tooltip 用人话，不再只写内部 source 名。
 function sourceLabel(s) {
   if (!s) return '';
   if (s === 'heuristic') return 'L1';
@@ -1268,8 +1270,27 @@ function sourceLabel(s) {
   return s;
 }
 
-function sourceBadge(r) {
-  const resp = parseMossResponse(r);
+function sourceTitle(s) {
+  if (!s) return '';
+  if (s === 'heuristic') return 'L1 特征匹配层（命令/敏感路径规则）';
+  if (s === 'logic_rule') return 'L2 逻辑规则层（意图/读写/授权）';
+  if (s === 'formal_engine') return 'L2.2 形式化引擎（组合链/数据流）';
+  if (s.startsWith('llm_reasoning')) return 'L3 LLM 语义层（判定取自 reasoning）';
+  if (s.startsWith('llm')) return 'L3 LLM 语义层';
+  if (s === 'whitelist_bypass') return '白名单直接放行（未进入深度分析）';
+  if (s === 'customer_policy') return '客户场景策略放行';
+  if (s === 'brain_rule') return 'Brain 自学习规则';
+  if (s === 'disabled') return '安全检测被整体禁用';
+  if (s === 'agent_moss') return 'AgentMoss 默认判定';
+  if (s.startsWith('gateway_fail')) return 'AgentMoss 不可用，网关按 fail-closed 拒绝';
+  if (s === 'llm_failure_fallback') return 'L3 调用失败，按 fail-open/fail-closed 兜底';
+  if (s === 'llm_circuit_open') return 'L3 熔断器打开，未发起请求';
+  if (s === 'llm_budget_skipped') return 'L3 prompt 预算不足，跳过语义分析';
+  return s;
+}
+
+function sourceBadge(r, resp) {
+  resp = resp || parseMossResponse(r);
   const s = String(resp.source || '');
   if (!s) return '';
   let cls = '';
@@ -1277,7 +1298,33 @@ function sourceBadge(r) {
   else if (s === 'whitelist_bypass') cls = ' src-allow';
   else if (s.startsWith('gateway_fail') || s === 'llm_failure_fallback'
       || s === 'llm_circuit_open' || s === 'llm_budget_skipped') cls = ' src-degraded';
-  return `<span class="ag-source-badge${cls}" title="${escapeHtml(s)}">${escapeHtml(sourceLabel(s))}</span>`;
+  return `<span class="ag-source-badge${cls}" title="${escapeHtml(sourceTitle(s))}">${escapeHtml(sourceLabel(s))}</span>`;
+}
+
+const LAYER_TITLES = {
+  'L1.1': 'L1.1 特征匹配层（命令/敏感路径规则）',
+  'L2.1': 'L2.1 逻辑规则层（意图/读写/授权）',
+  'L2.2': 'L2.2 形式化引擎（组合链/数据流）',
+  'L3.1': 'L3.1 LLM 语义分析层',
+};
+
+function layerBadges(r) {
+  const layers = parseLayers(r.violated_layers);
+  if (!layers.length) return '';
+  return layers.map(l => {
+    const key = String(l);
+    return `<span class="ag-source-badge" title="${escapeHtml(LAYER_TITLES[key] || key)}">${escapeHtml(key)}</span>`;
+  }).join('');
+}
+
+function evidenceBadges(r) {
+  const resp = parseMossResponse(r);
+  // Deny 优先精确层号；没有层号（如 fail_closed）才退回 source 徽标。
+  if (String(r.decision) === 'Deny') {
+    const layers = layerBadges(r);
+    if (layers) return layers;
+  }
+  return sourceBadge(r, resp);
 }
 
 function statusBadges(r) {
@@ -1289,7 +1336,7 @@ function statusBadges(r) {
     h += `<span class="ag-status-badge" title="${escapeHtml(degraded.join('; '))}">${escapeHtml(tr('degradedBadge'))}</span>`;
   }
   if (['fail_open', 'fail_closed', 'circuit_open', 'failed_but_blocked'].includes(out)) {
-    h += `<span class="ag-status-badge" title="${escapeHtml(out)}">${escapeHtml(out)}</span>`;
+    h += `<span class="ag-status-badge" title="${escapeHtml('L3 结局：' + out)}">${escapeHtml(out)}</span>`;
   }
   if (r.storage_degraded) {
     h += `<span class="ag-status-badge" title="${escapeHtml(tr('storageDegradedBadge'))}">${escapeHtml(tr('storageDegradedBadge'))}</span>`;
@@ -1456,7 +1503,7 @@ function updateRecent(data, force) {
       <td>${badge(r.decision)}</td>
       <td>${r.risk_level ? badge(r.risk_level) : '-'}</td>
       <td style="font-size:12px;color:var(--muted)">${r.analysis_duration_ms||0}ms</td>
-      <td class="reason-cell" title="${escapeHtml(r.reason||'')}">${sourceBadge(r)}${statusBadges(r)}${escapeHtml(r.reason||'-')}</td>
+      <td class="reason-cell" title="${escapeHtml(r.reason||'')}">${evidenceBadges(r)}${statusBadges(r)}${escapeHtml(r.reason||'-')}</td>
       <td><a href="#" class="ag-detail-link" data-detail="${idx}">${escapeHtml(tr('detail'))}</a></td>
       <td>${parseChainGraphFromRow(r) ? `<button class="ag-chain-btn" data-chain="${idx}">${escapeHtml(tr('viewChain'))}</button>` : ''}</td>
     </tr>
