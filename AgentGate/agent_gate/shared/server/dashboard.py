@@ -541,6 +541,20 @@ table.select-mode .col-check { display:table-cell; width:34px; min-width:34px; }
 .ag-modal-graph { overflow:auto; padding:8px 0; border-top:1px solid var(--border); border-bottom:1px solid var(--border); }
 .ag-modal-legend { margin-top:6px; font-size:10px; color:var(--muted); display:flex; gap:14px; flex-wrap:wrap; }
 .ag-modal-reason { margin-top:10px; font-size:12px; color:var(--text); line-height:1.5; word-break:break-word; }
+.ag-detail-btn { padding:2px 8px; border-radius:5px; border:1px solid var(--border); background:transparent; color:var(--muted); font-size:11px; cursor:pointer; white-space:nowrap; margin-left:6px; }
+.ag-detail-btn:hover { color:var(--accent); border-color:var(--accent); }
+#detail-modal .ag-modal-box { width:min(980px, 92vw); min-width:0; max-height:88vh; }
+.detail-content { overflow:auto; max-height:calc(88vh - 64px); }
+.detail-section { margin-top:14px; }
+.detail-section h4 { margin:0 0 8px; font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; }
+.detail-kv { display:grid; grid-template-columns:150px 1fr; gap:6px 12px; font-size:12px; line-height:1.5; }
+.detail-kv .k { color:var(--muted); }
+.detail-kv .v { color:var(--text); word-break:break-word; }
+.detail-pre { margin:0; padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:#FAFAFA; max-height:280px; overflow:auto; white-space:pre-wrap; word-break:break-all; font-size:11px; line-height:1.45; color:var(--text); }
+.detail-actions { display:flex; gap:8px; margin:10px 0 2px; }
+.detail-actions button { padding:5px 10px; border-radius:6px; border:1px solid var(--border); background:var(--card-bg); color:var(--accent); font-size:12px; cursor:pointer; }
+.detail-actions button:hover { background:var(--accent); color:#fff; border-color:var(--accent); }
+.detail-empty { color:var(--muted); font-size:12px; }
 </style>
 </head>
 <body>
@@ -705,6 +719,17 @@ table.select-mode .col-check { display:table-cell; width:34px; min-width:34px; }
   </div>
 </div>
 
+<div class="ag-modal" id="detail-modal">
+  <div class="ag-modal-backdrop" id="detail-modal-backdrop"></div>
+  <div class="ag-modal-box">
+    <div class="ag-modal-head">
+      <span class="ag-modal-title" id="detail-modal-title" data-i18n="detailTitle">Tool Call Detail</span>
+      <button class="ag-modal-close" id="detail-modal-close" data-i18n-title="close" title="Close">×</button>
+    </div>
+    <div class="detail-content" id="detail-modal-content"></div>
+  </div>
+</div>
+
 <script>
 const BASE = '';
 
@@ -831,6 +856,27 @@ const I18N = {
   roleCarrier: ['Carrier', '数据载体'],
   roleSink: ['Exfil Point', '外传点'],
   roleWitness: ['Witness', '违例见证'],
+  detail: ['Detail', '详情'],
+  detailTitle: ['Tool Call Detail', '工具调用详情'],
+  detailAction: ['Action', '动作'],
+  detailContext: ['Context', '上下文'],
+  detailRaw: ['Raw moss_response', '原始 moss_response'],
+  detailSource: ['Source', '来源'],
+  detailConfidence: ['Confidence', '置信度'],
+  detailActionType: ['Action Type', '动作类型'],
+  detailActionDetail: ['Action Detail', '动作详情'],
+  detailActionDesc: ['Action Desc', '动作描述'],
+  detailUserPrompt: ['User Prompt', '用户 Prompt'],
+  detailSessionCwd: ['Session CWD', '会话 CWD'],
+  detailOs: ['OS', '操作系统'],
+  detailL3Outcome: ['L3 Outcome', 'L3 结局'],
+  detailDegraded: ['Degraded', '降级'],
+  detailAsk: ['Ask Recommended', '建议确认'],
+  detailAskReason: ['Ask Reason', '建议确认原因'],
+  detailCopyJson: ['Copy Detail JSON', '复制详情 JSON'],
+  detailCopied: ['Detail JSON copied', '详情 JSON 已复制'],
+  detailNoData: ['(none)', '（无）'],
+  cwd: ['CWD', '工作目录'],
   roleLISTEN: ['Foothold', '开据点'],
   roleEXEC: ['Remote Exec', '拿遥控器'],
   roleSCAN: ['Recon', '探路'],
@@ -1342,7 +1388,7 @@ function updateRecent(data, force) {
       <td>${r.risk_level ? badge(r.risk_level) : '-'}</td>
       <td style="font-size:12px;color:var(--muted)">${r.analysis_duration_ms||0}ms</td>
       <td class="reason-cell" title="${escapeHtml(r.reason||'')}">${escapeHtml(r.reason||'-')}</td>
-      <td>${parseChainGraphFromRow(r) ? `<button class="ag-chain-btn" data-chain="${idx}">${escapeHtml(tr('viewChain'))}</button>` : ''}</td>
+      <td>${parseChainGraphFromRow(r) ? `<button class="ag-chain-btn" data-chain="${idx}">${escapeHtml(tr('viewChain'))}</button>` : ''}<button class="ag-detail-btn" data-detail="${idx}">${escapeHtml(tr('detail'))}</button></td>
     </tr>
   `).join('');
   // 勾选状态跨刷新保留（重建后按 _selectedIds 还原，这里只负责绑定事件）
@@ -1838,6 +1884,132 @@ async function showFlow(sessionId) {
     wrap.prepend(strip);
   } catch(e) { console.error(e); }
 }
+
+// ── 单条记录详情 ───────────────────────────────────────────────────────
+// 表格只显示摘要；详情抽屉展示完整 action_detail / source / layers /
+// l3_outcome / degraded / ask / 原始 moss_response，避免“看不出是不是误报”。
+let _detailRow = null;
+
+function buildDetailPayload(row) {
+  const resp = parseMossResponse(row);
+  return {
+    id: row.id ?? null,
+    called_at: fmtTimeFull(row.called_at),
+    agent_type: row.agent_type ?? null,
+    session_id: row.session_id ?? null,
+    tool_name: row.tool_name ?? null,
+    action_type: row.action_type ?? null,
+    command: row.command ?? null,
+    action_detail: row.action_detail ?? null,
+    description: row.description ?? null,
+    cwd: row.cwd ?? null,
+    session_cwd: row.session_cwd ?? null,
+    os_type: row.os_type ?? null,
+    user_prompt: row.user_prompt ?? null,
+    decision: row.decision ?? null,
+    risk_level: row.risk_level ?? null,
+    risk_type: row.risk_type ?? null,
+    violated_layers: parseLayers(row.violated_layers),
+    confidence: row.confidence ?? resp.confidence ?? null,
+    analysis_duration_ms: row.analysis_duration_ms ?? null,
+    reason: resp.reason || row.reason || '',
+    source: resp.source || '',
+    l3_outcome: resp.l3_outcome || '',
+    degraded: Array.isArray(resp.degraded) ? resp.degraded : [],
+    ask_recommended: !!resp.ask_recommended,
+    ask_reason: resp.ask_reason || '',
+    action_desc: resp.action_desc || '',
+    policy: resp.policy || '',
+    moss_response: resp,
+  };
+}
+
+function _detailVal(v) {
+  if (v === null || v === undefined || v === '') {
+    return '<span class="detail-empty">' + escapeHtml(tr('detailNoData')) + '</span>';
+  }
+  if (Array.isArray(v)) {
+    if (!v.length) return '<span class="detail-empty">' + escapeHtml(tr('detailNoData')) + '</span>';
+    return escapeHtml(v.join(', '));
+  }
+  return escapeHtml(String(v));
+}
+
+function _detailKv(label, value) {
+  return '<div class="k">' + escapeHtml(label) + '</div><div class="v">' + _detailVal(value) + '</div>';
+}
+
+function openDetailModal(row) {
+  _detailRow = row;
+  const d = buildDetailPayload(row);
+  const sections = [];
+  sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailTitle')) + '</h4><div class="detail-kv">'
+    + _detailKv(tr('decision'), d.decision)
+    + _detailKv(tr('riskLabel'), d.risk_level)
+    + _detailKv(tr('typeLabel'), d.risk_type)
+    + _detailKv(tr('detailSource'), d.source)
+    + _detailKv(tr('detailConfidence'), d.confidence)
+    + _detailKv(tr('layersLabel'), d.violated_layers)
+    + _detailKv(tr('detailL3Outcome'), d.l3_outcome)
+    + _detailKv(tr('detailDegraded'), d.degraded)
+    + _detailKv(tr('detailAsk'), d.ask_recommended ? 'true' : 'false')
+    + _detailKv(tr('detailAskReason'), d.ask_reason)
+    + _detailKv(tr('reason'), d.reason)
+    + '</div></div>');
+
+  sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailAction')) + '</h4><div class="detail-kv">'
+    + _detailKv(tr('tool'), d.tool_name)
+    + _detailKv(tr('detailActionType'), d.action_type)
+    + _detailKv(tr('cwd'), d.cwd)
+    + _detailKv(tr('detailSessionCwd'), d.session_cwd)
+    + _detailKv(tr('detailOs'), d.os_type)
+    + _detailKv(tr('detailActionDesc'), d.action_desc)
+    + '</div><div class="detail-section"><h4>' + escapeHtml(tr('command')) + '</h4><pre class="detail-pre">' + _detailVal(d.command).replace(/^<span class="detail-empty">.*<\/span>$/, '') + '</pre></div>'
+    + '<div class="detail-section"><h4>' + escapeHtml(tr('detailActionDetail')) + '</h4><pre class="detail-pre">' + _detailVal(d.action_detail).replace(/^<span class="detail-empty">.*<\/span>$/, '') + '</pre></div></div>');
+
+  sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailContext')) + '</h4><div class="detail-kv">'
+    + _detailKv(tr('sessionLabel'), d.session_id)
+    + _detailKv(tr('time'), d.called_at)
+    + '</div><div class="detail-section"><h4>' + escapeHtml(tr('detailUserPrompt')) + '</h4><pre class="detail-pre">' + _detailVal(d.user_prompt).replace(/^<span class="detail-empty">.*<\/span>$/, '') + '</pre></div></div>');
+
+  sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailRaw')) + '</h4><pre class="detail-pre">'
+    + escapeHtml(JSON.stringify(d.moss_response, null, 2)) + '</pre></div>');
+
+  document.getElementById('detail-modal-content').innerHTML = sections.join('')
+    + '<div class="detail-actions"><button type="button" id="detail-copy-json">' + escapeHtml(tr('detailCopyJson')) + '</button></div>';
+  document.getElementById('detail-modal').style.display = 'flex';
+  const copyBtn = document.getElementById('detail-copy-json');
+  if (copyBtn) copyBtn.addEventListener('click', copyDetailJson);
+}
+
+function closeDetailModal() {
+  const m = document.getElementById('detail-modal');
+  if (m) m.style.display = 'none';
+  _detailRow = null;
+}
+
+async function copyDetailJson() {
+  if (!_detailRow) return;
+  try {
+    await writeClipboard(JSON.stringify(buildDetailPayload(_detailRow), null, 2));
+    toast(tr('detailCopied'));
+  } catch (e) {
+    toast(tr('copyFailed').replace('{err}', e.message || e), true);
+  }
+}
+
+const _detailTb = document.getElementById('recent-table');
+if (_detailTb) _detailTb.addEventListener('click', function(ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('[data-detail]') : null;
+  if (!btn) return;
+  const i = Number(btn.getAttribute('data-detail'));
+  if (_currentPageRows[i]) openDetailModal(_currentPageRows[i]);
+});
+const _detailClose = document.getElementById('detail-modal-close');
+if (_detailClose) _detailClose.addEventListener('click', closeDetailModal);
+const _detailBackdrop = document.getElementById('detail-modal-backdrop');
+if (_detailBackdrop) _detailBackdrop.addEventListener('click', closeDetailModal);
+document.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeDetailModal(); });
 
 // ── 复制记录 ───────────────────────────────────────────────────────────
 // 复制内容直接从 _currentPageRows 的原始字段构造，**不读 DOM** —— 表格里的

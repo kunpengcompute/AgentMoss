@@ -121,6 +121,23 @@ def test_recent_table_shows_reason_column():
     assert "escapeHtml(r.reason" in DASHBOARD_HTML
 
 
+def test_detail_modal_is_wired_up():
+    """单条记录详情：入口、抽屉、完整字段和原始 moss_response 都要存在。"""
+    for element_id in (
+        "detail-modal", "detail-modal-content", "detail-modal-close", "detail-modal-backdrop",
+    ):
+        assert f'id="{element_id}"' in DASHBOARD_HTML, element_id
+    assert "function openDetailModal(" in DASHBOARD_HTML
+    assert "function buildDetailPayload(" in DASHBOARD_HTML
+    assert "data-detail=" in DASHBOARD_HTML
+    for field in (
+        "action_detail", "risk_type", "violated_layers", "l3_outcome",
+        "degraded", "ask_recommended", "ask_reason", "source", "moss_response",
+    ):
+        assert field in DASHBOARD_HTML, field
+    assert "detail-copy-json" in DASHBOARD_HTML
+
+
 def test_delete_records_is_wired_up():
     """删除记录：入口、多选工具栏、确认框和按 ids 删除的请求体都要存在。"""
     for element_id in (
