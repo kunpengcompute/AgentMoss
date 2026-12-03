@@ -313,6 +313,7 @@ async def analyze(
         risk_level=moss_result.get("risk_level", ""),
         risk_type=moss_result.get("risk_type", ""),
         violated_layers=moss_result.get("violated_layers", []),
+        evidence=moss_result.get("evidence", []) or [],
         policy=moss_result.get("policy", ""),
         confidence=moss_result.get("confidence", 0),
         analysis_duration_ms=elapsed,

@@ -64,7 +64,7 @@ def test_copy_records_is_wired_up():
     assert "_currentPageRows" in DASHBOARD_HTML
     # P2：复制优先用 moss_response 的完整 reason，并带上 source/ask/存储降级
     assert "resp.reason || r.reason" in DASHBOARD_HTML
-    for field in ("source", "ask_recommended", "ask_reason", "action_desc", "storage_degraded"):
+    for field in ("source", "ask_recommended", "ask_reason", "action_desc", "storage_degraded", "evidence"):
         assert field in DASHBOARD_HTML, field
 
 
@@ -134,6 +134,8 @@ def test_source_and_status_badges_are_wired_up():
     assert "${evidenceBadges(r)}${statusBadges(r)}" in DASHBOARD_HTML
     assert "function evidenceBadges(" in DASHBOARD_HTML
     assert "function layerBadges(" in DASHBOARD_HTML
+    assert "function legacyBadge(" in DASHBOARD_HTML
+    assert "src-legacy" in DASHBOARD_HTML
     assert "L1.1" in DASHBOARD_HTML and "L2.2" in DASHBOARD_HTML and "L3.1" in DASHBOARD_HTML
     for label in ("heuristic", "logic_rule", "formal_engine", "whitelist_bypass", "customer_policy"):
         assert label in DASHBOARD_HTML, label
@@ -163,7 +165,7 @@ def test_detail_modal_is_wired_up():
     for field in (
         "action_detail", "risk_type", "violated_layers", "l3_outcome",
         "degraded", "ask_recommended", "ask_reason", "source", "moss_response",
-        "storage_degraded",
+        "storage_degraded", "evidence",
     ):
         assert field in DASHBOARD_HTML, field
     assert "detail-copy-json" in DASHBOARD_HTML

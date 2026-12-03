@@ -149,6 +149,9 @@ class AgentGateResponse(BaseModel):
     risk_level: str = Field(default="", description="low / medium / high / critical")
     risk_type: str = Field(default="", description="Risk category")
     violated_layers: list[str] = Field(default_factory=list)
+    evidence: list[dict[str, Any]] = Field(
+        default_factory=list, description="Structured evidence from AgentMoss (field/line/rule)"
+    )
     policy: str = Field(default="")
     confidence: int = Field(default=0, description="Confidence score 0-100")
     analysis_duration_ms: float = Field(default=0.0)

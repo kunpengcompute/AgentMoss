@@ -169,6 +169,8 @@ class AnalyzeResponse(BaseModel):
     #: 看板用它区分“确定性规则拦的”与“L3 模型判的/没判完的”。
     source: str = Field(default="", description="Decision source (heuristic/logic_rule/llm/...)")
     action_desc: str = Field(default="", description="Action description (judgment.action_desc)")
+    #: 结构化证据（当前 L1 写文件内容扫描）：字段/行/列/片段/规则/精度。
+    evidence: list[dict] = Field(default_factory=list, description="Structured evidence (field/line/rule/...)")
     violated_layers: list[str] = Field(default_factory=list, description="Triggered detection layers")
     policy: str = Field(default="", description="Cerberus Policy TOML (when allowed)")
     violated_policy: str = Field(default="", description="Violated policy clause (when denied)")

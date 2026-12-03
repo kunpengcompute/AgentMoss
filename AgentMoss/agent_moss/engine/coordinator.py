@@ -292,6 +292,7 @@ class AgentMossBot:
                     violated_layers=violated_layers,
                     ask_recommended=bool(getattr(heuristic_result, "ask_reason", "")),
                     ask_reason=getattr(heuristic_result, "ask_reason", ""),
+                    evidence=list(getattr(heuristic_result, "evidence", []) or []),
                 )
         else:
             heuristic_result = HeuristicResult(hit=False)

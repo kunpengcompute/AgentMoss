@@ -1012,6 +1012,7 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             risk_type=result.get("risk_type", ""),
             source=str(result.get("source", "") or ""),
             action_desc=str(result.get("action_desc", "") or ""),
+            evidence=result.get("evidence", []) or [],
             violated_layers=result.get("violated_layers", []),
             policy=result.get("policy", ""),
             violated_policy=result.get("violated_policy", ""),
