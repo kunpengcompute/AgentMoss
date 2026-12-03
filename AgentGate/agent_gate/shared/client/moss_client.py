@@ -576,6 +576,7 @@ class MossClient:
                 "AgentMoss 分析超时/不可用，无法完成安全检查；建议向用户确认是否继续。"
                 if ask else ""
             ),
+            "source": f"gateway_fail_closed({mode})",
         }
 
     async def close(self) -> None:
