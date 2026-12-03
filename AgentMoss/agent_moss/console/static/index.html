@@ -701,8 +701,8 @@ function render_overview() {
         <div class="ag-stat-card"><div class="label">${t('L1 规则启用', 'L1 Rules Enabled')}</div><div class="value">${countEnabled(state.config.L1_rules, 'L1_heuristic')}/${countRules(state.config.L1_rules)}</div></div>
         <div class="ag-stat-card"><div class="label">${t('L2 规则启用', 'L2 Rules Enabled')}</div><div class="value">${countEnabledL2()}/${countRulesL2()}</div></div>
         <div class="ag-stat-card"><div class="label">${t('L3 Skills 启用', 'L3 Skills Enabled')}</div><div class="value">${countEnabledSkills(state.config.L3_skills, 'L3_llm_analysis')}/${countSkills(state.config.L3_skills)}</div></div>
-        <div class="ag-stat-card"><div class="label">${t('Agent 定制规则', 'Agent custom rules')}</div><div class="value">${countPartitionedRules(state.agentRules?.agents || {})}</div></div>
-        <div class="ag-stat-card"><div class="label">${t('场景定制规则', 'Scenario custom rules')}</div><div class="value">${countPartitionedRules(state.scenarioRules?.scenarios || {})}</div></div>
+        <div class="ag-stat-card"><div class="label">${t('Agent 定制规则启用', 'Agent custom rules enabled')}</div><div class="value">${countPartitionedEnabled(state.agentRules?.agents || {}, 'agent_rules_enabled')}/${countPartitionedRules(state.agentRules?.agents || {})}</div></div>
+        <div class="ag-stat-card"><div class="label">${t('场景定制规则启用', 'Scenario custom rules enabled')}</div><div class="value">${countPartitionedEnabled(state.scenarioRules?.scenarios || {}, 'scenario_rules_enabled')}/${countPartitionedRules(state.scenarioRules?.scenarios || {})}</div></div>
       </div>
       <div style="font-size:11px;color:var(--ag-text-secondary);margin-top:6px">
         ${t('说明：LTL 时序规则属 L2（开关在 L2 页）；Agent/场景为按 id 分区的定制规则，有独立总开关。', 'Note: LTL timing rules belong to L2 (toggle on L2 page); Agent/Scenario are id-partitioned custom rules with their own master switches.')}
@@ -839,6 +839,21 @@ function countRules(lr) { if (!lr) return 0; return Object.values(lr).reduce((s,
 function countPartitionedRules(partitions) {
   if (!partitions) return 0;
   return Object.values(partitions).reduce((s, cats) => s + countRules(cats), 0);
+}
+// 启用数口径与子页一致：id → 类别 → 单条规则；类别关闭/规则关闭/source_removed 都算未启用。
+// 层级总开关（agent_rules_enabled / scenario_rules_enabled）关闭时整体归 0。
+function countPartitionedEnabled(partitions, layerKey) {
+  if (!partitions) return 0;
+  if (layerKey && state.config.layers?.[layerKey] === false) return 0;
+  let total = 0;
+  for (const cats of Object.values(partitions)) {
+    if (!cats) continue;
+    for (const c of Object.values(cats)) {
+      if (!c || c.category_enabled === false) continue;
+      total += platformFilteredRules(c.rules).filter(r => r.enabled && !r.source_removed).length;
+    }
+  }
+  return total;
 }
 // 统计"启用"的规则数，口径与后端执行一致：层级开 && 大类开 && 单条规则开。
 // layerKey 为层级总开关（如 L1_heuristic），关闭时返回 0。
@@ -1401,7 +1416,7 @@ function renderAgentRuleItem(agentId, catName, r) {
   const patternLabel = isValue ? t('白名单', 'Whitelist') : (r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule')));
   const reasonLabel = r.reason || r.desc ? t('原因', 'Reason') : (r.lang ? t('语言', 'Language') : t('说明', 'Description'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${reasonLabel}: ${reasonDisplay || t('(无)', '(none)')}`;
-  const delBtn = r.builtin ? '' : `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>`;
+  const delBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>` : '';
   return `<div class="ag-rule-item" title="${escapeHtml(tooltip)}">
     <div class="ag-rule-body">
       <div class="ag-rule-tags">${tagLine}</div>
@@ -1511,7 +1526,7 @@ function renderScenarioRuleItem(scenarioId, catName, r) {
     + (r.pattern ? riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') : '');
   const patternLabel = r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${t('原因', 'Reason')}: ${reasonDisplay || t('(无)', '(none)')}`;
-  const delBtn = r.builtin ? '' : `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>`;
+  const delBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>` : '';
   return `<div class="ag-rule-item" title="${escapeHtml(tooltip)}">
     <div class="ag-rule-body">
       <div class="ag-rule-tags">${tagLine}</div>
