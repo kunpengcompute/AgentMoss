@@ -22,13 +22,82 @@ import gzip
 import json
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
+
+from loguru import logger
 
 from .db import get_db
 
 PROXY_TABLE = "v3_proxy_events"
 TOOL_CALLS_PREFIX = "tool_calls"
+TOOL_CALLS_STAGE_PREFIX = ".tool_calls-win-v2-" if os.name == "nt" else ".tool_calls-v2-"
 PROXY_PREFIX = "proxy_events"
+
+
+class ArchiveBatchChanged(RuntimeError):
+    """The live rows no longer match the planned tool call archive batch."""
+
+
+@contextmanager
+def _open_directory(directory: Path) -> Iterator[int]:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def lock_archive_directory(directory: Path) -> Iterator[int | None]:
+    if os.name == "nt":
+        from msvcrt import LK_LOCK, locking
+
+        # The lock file must retain its identity across maintenance runs.
+        with (directory / ".tool_calls.lock").open("a+b") as lock_file:
+            lock_file.seek(0)
+            locking(lock_file.fileno(), LK_LOCK, 1)
+            yield None
+        return
+
+    from fcntl import LOCK_EX, flock
+
+    with _open_directory(directory) as fd:
+        flock(fd, LOCK_EX)
+        yield fd
+
+
+def publish_tool_archive(staged: Path, destination: Path) -> None:
+    if os.name == "nt":
+        from ctypes import WinDLL, WinError, get_last_error, wintypes
+
+        move = WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        move.restype = wintypes.BOOL
+        MOVEFILE_WRITE_THROUGH = 0x8
+        if not move(str(staged), str(destination), MOVEFILE_WRITE_THROUGH):
+            raise WinError(get_last_error())
+        return
+
+    os.link(staged, destination)
+
+
+def sync_archive_directory(directory: Path, fd: int) -> None:
+    os.fsync(fd)
+    # A previous attempt may have created the directory without syncing its parent.
+    with _open_directory(directory.parent) as parent_fd:
+        os.fsync(parent_fd)
+
+
+def remove_abandoned_tool_archives(directory: Path) -> None:
+    """Reclaim stages from lock-aware writers while holding the directory lock."""
+    for stage in directory.glob(f"{TOOL_CALLS_STAGE_PREFIX}*.tmp"):
+        try:
+            stage.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("无法清除归档暂存文件: {}", stage)
 
 
 # ── tool_calls（委托 Repository 的历史实现，保持统计同步逻辑不变） ──
@@ -163,10 +232,10 @@ def cleanup_archives(
     if not archive_dir.exists():
         empty = {"deleted": 0, "files": 0, "bytes": 0}
         return {"deleted": 0, "files": 0, "bytes": 0, "tool": empty, "proxy": empty}
-    tool = _cleanup_group(
-        archive_dir, TOOL_CALLS_PREFIX, tool_max_bytes, tool_max_age_days
-    )
-    proxy = _cleanup_group(archive_dir, PROXY_PREFIX, proxy_max_bytes, proxy_max_age_days)
+    with lock_archive_directory(archive_dir):
+        remove_abandoned_tool_archives(archive_dir)
+        tool = _cleanup_group(archive_dir, TOOL_CALLS_PREFIX, tool_max_bytes, tool_max_age_days)
+        proxy = _cleanup_group(archive_dir, PROXY_PREFIX, proxy_max_bytes, proxy_max_age_days)
     return {
         "deleted": tool["deleted"] + proxy["deleted"],
         "files": tool["files"] + proxy["files"],

@@ -128,9 +128,14 @@ def run_storage_maintenance(agent_id: str = "default") -> dict:
 
         # 1) 先归档最老的记录。AgentMoss 只应看 AgentGate 当前保留窗口，
         #    不能在归档前把老数据 review 进去（否则旧数据仍留在链状态里）。
-        from .archive import archive_tool_calls
+        from .archive import ArchiveBatchChanged, archive_tool_calls
 
-        archived, file_path = archive_tool_calls(keep, keep_bytes)
+        try:
+            archived, file_path = archive_tool_calls(keep, keep_bytes)
+        except ArchiveBatchChanged:
+            _run_cleanup()
+            result["skipped"] = "batch-changed"
+            return result
         if archived <= 0:
             _run_cleanup()
             result["skipped"] = "nothing-to-archive"
