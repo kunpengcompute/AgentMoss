@@ -131,7 +131,10 @@ def test_source_and_status_badges_are_wired_up():
     assert "function statusBadges(" in DASHBOARD_HTML
     assert "ag-source-badge" in DASHBOARD_HTML
     assert "ag-status-badge" in DASHBOARD_HTML
-    assert "${sourceBadge(r)}${statusBadges(r)}" in DASHBOARD_HTML
+    assert "${evidenceBadges(r)}${statusBadges(r)}" in DASHBOARD_HTML
+    assert "function evidenceBadges(" in DASHBOARD_HTML
+    assert "function layerBadges(" in DASHBOARD_HTML
+    assert "L1.1" in DASHBOARD_HTML and "L2.2" in DASHBOARD_HTML and "L3.1" in DASHBOARD_HTML
     for label in ("heuristic", "logic_rule", "formal_engine", "whitelist_bypass", "customer_policy"):
         assert label in DASHBOARD_HTML, label
 
