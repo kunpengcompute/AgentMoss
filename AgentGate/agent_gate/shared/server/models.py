@@ -186,7 +186,12 @@ class AgentGateResponse(BaseModel):
     ask_reason: str = Field(
         default="", description="Why user confirmation is recommended"
     )
-    source: str = Field(default="agent_moss", description="Analysis source: agent_moss / fail_closed")
+    #: 保持旧语义：调用方据此识别“响应来自 AgentGate/AgentMoss 网关”。
+    #: 不要把它改成 AgentMoss 内部判定层来源，否则会破坏已对接 agent 的判断。
+    source: str = Field(default="agent_moss", description="Gateway source: agent_moss")
+    #: AgentMoss 内部判定层来源（新增字段，向后兼容）：
+    #: heuristic / logic_rule / llm / whitelist_bypass / customer_policy / ...
+    judgment_source: str = Field(default="", description="AgentMoss decision source (heuristic/llm/...)")
 
 
 # --- Trace query models ---

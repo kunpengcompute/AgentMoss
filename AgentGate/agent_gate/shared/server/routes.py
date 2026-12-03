@@ -307,6 +307,16 @@ async def analyze(
     if _maybe_trigger_review(moss_client, agent_id, repo, close_client=owns_moss_client) and owns_moss_client:
         request.state.gate_owned_moss_client = None
 
+    # 兼容已对接 agent：source 继续表示“网关结果来源”（agent_moss /
+    # gateway_fail_closed / gateway_gate_protocol_rejected / ...）。
+    # AgentMoss 内部判定层来源放到新字段 judgment_source，避免把 heuristic/llm
+    # 写进旧 source 破坏客户端逻辑。
+    _moss_source = str(moss_result.get("source") or "")
+    _is_gateway_source = _moss_source.startswith("gateway_")
+    _public_source = _moss_source if (_is_gateway_source or not _moss_source) else "agent_moss"
+    _judgment_source = "" if _is_gateway_source else (
+        _moss_source if _moss_source not in ("", "agent_moss") else ""
+    )
     return AgentGateResponse(
         decision=moss_result.get("decision", "Deny"),
         reason=moss_result.get("reason", ""),
@@ -327,7 +337,8 @@ async def analyze(
         ask_recommended=bool(moss_result.get("ask_recommended", False)),
         ask_reason=str(moss_result.get("ask_reason") or ""),
         collected_context=context,
-        source=str(moss_result.get("source") or "agent_moss"),
+        source=_public_source or "agent_moss",
+        judgment_source=_judgment_source,
     )
 
 
