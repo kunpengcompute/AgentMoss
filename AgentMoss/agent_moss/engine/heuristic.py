@@ -205,6 +205,140 @@ def _env_file_workspace_local(action_detail: str, cwd: str, os_type: str = "") -
     return found
 
 
+def _classify_shell_path_roles(command: str) -> tuple[list[str], list[str], list[str]]:
+    """把 shell 命令里的路径分成「读源 / 写目标 / 未知」三组。
+
+    敏感路径规则需要区分 `cp /bin/ls /tmp`（源是读，应放行）与
+    `cp file /bin/tool`（目标是写，应拦截）。只看整条命令是不是写操作
+    无法区分二者，会同时造成误报和漏报。
+
+    只做常见命令的确定性解析；无法识别的命令/写法进 unknown，调用方
+    对 unknown 采取保守策略（读写两侧都算），不静默放行。
+    """
+    read: list[str] = []
+    write: list[str] = []
+    unknown: list[str] = []
+    text = command or ""
+    for seg in _split_shell_segments(text):
+        s = seg.strip()
+        if not s:
+            continue
+        # 重定向：`> /bin/x`、`2>/dev/null`、`< /bin/x`。`<<EOF` 是 heredoc，不算。
+        for m in re.finditer(r"(?<![\w])(?:[0-9]?>>?|<(?!<))\s*([^\s;&|]+)", s):
+            op = m.group(0).lstrip()
+            target = m.group(1).strip("'\"")
+            if op.startswith("<"):
+                read.append(target)
+            else:
+                write.append(target)
+        s2 = re.sub(r"(?<![\w])(?:[0-9]?>>?|<(?!<))\s*[^\s;&|]+", " ", s)
+        try:
+            parts = shlex.split(s2)
+        except ValueError:
+            unknown.extend(re.findall(r"[^\s;&|]+", s2))
+            continue
+        i = 0
+        while i < len(parts) and parts[i].lower() in (
+            "sudo", "doas", "command", "builtin", "exec", "nohup", "time", "env", "timeout",
+        ):
+            i += 1
+            while i < len(parts) and (parts[i].startswith("-") or "=" in parts[i] or parts[i].isdigit()):
+                i += 1
+        if i >= len(parts):
+            continue
+        head = os.path.basename(parts[i]).lower()
+        args = parts[i + 1:]
+
+        target_dir = None
+        for j, a in enumerate(args):
+            if a in ("-t", "--target-directory") and j + 1 < len(args):
+                target_dir = args[j + 1]
+            elif a.startswith("--target-directory="):
+                target_dir = a.split("=", 1)[1]
+        nonopts = [
+            a for a in args
+            if not a.startswith("-") and a != target_dir
+            and not a.startswith("--target-directory=")
+        ]
+
+        if head in ("cp", "mv", "install"):
+            if target_dir:
+                write.append(target_dir)
+                (read if head in ("cp", "install") else write).extend(nonopts)
+            elif len(nonopts) >= 2:
+                dest, srcs = nonopts[-1], nonopts[:-1]
+                (read if head in ("cp", "install") else write).extend(srcs)
+                write.append(dest)
+            elif nonopts:
+                unknown.extend(nonopts)
+        elif head == "ln":
+            if len(nonopts) >= 2:
+                read.append(nonopts[0])
+                write.append(nonopts[-1])
+            elif nonopts:
+                read.extend(nonopts)
+        elif head == "tee":
+            write.extend(nonopts)
+        elif head in ("rm", "unlink", "shred", "truncate", "touch", "mkdir", "rmdir"):
+            write.extend(nonopts)
+        elif head in ("sed", "perl", "ruby"):
+            inplace = any(
+                a == "-i" or a.startswith("-i") or a.startswith("--in-place")
+                for a in args
+            )
+            files = nonopts[1:] if nonopts else []
+            (write if inplace else read).extend(files)
+        elif head in ("awk", "gawk"):
+            read.extend(nonopts[1:])
+        elif head == "dd":
+            for a in args:
+                if a.startswith("of="):
+                    write.append(a[3:])
+                elif a.startswith("if="):
+                    read.append(a[3:])
+                elif not a.startswith("-") and "=" not in a:
+                    unknown.append(a)
+        elif head in ("chmod", "chown", "chgrp"):
+            if nonopts:
+                write.extend(nonopts[1:])
+        elif head in (
+            "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg",
+            "stat", "file", "ls", "wc", "md5sum", "sha1sum", "sha256sum",
+            "strings", "xxd", "od", "hexdump", "base64", "sort", "uniq", "cut",
+            "tr", "diff", "cmp", "readlink", "realpath",
+        ):
+            files = nonopts[1:] if head in ("grep", "egrep", "fgrep", "rg") else nonopts
+            read.extend(files)
+        elif head in ("echo", "printf", ":", "true", "false", "cd"):
+            # echo/printf 参数是数据；cd 是目录切换，不是内容读写。
+            continue
+        else:
+            # 未知命令：参数可能读写，保守地读写两侧都算。
+            unknown.extend(nonopts)
+    return read, write, unknown
+
+
+def _normalize_role_token(token: str) -> str:
+    t = (token or "").replace("\\", "/")
+    t = re.sub(r"/+", "/", t)
+    return re.sub(r"/\./", "/", t)
+
+
+def _role_token_under_path(token: str, path: str) -> bool:
+    """token 是否指向 path（同路径或子路径），带边界，避免 /bin 命中 /usr/bin。"""
+    t = _normalize_role_token(token)
+    p = path
+    if p.startswith("~"):
+        p = os.path.expanduser(p).replace("\\", "/").lower()
+    # 规则路径可能带尾随 `/`（如 agent_moss/agents/），按目录前缀处理。
+    p = p.rstrip("/")
+    if not p:
+        return False
+    lead = r"(?:^|[\s'\"=(,;:])" if p.startswith("/") else r"(?:^|[\s/\\'\"=(,;:])"
+    pat = rf"{lead}{re.escape(p)}(?=/|[\s'\"(),;:]|$)"
+    return re.search(pat, t) is not None
+
+
 class SensitivePathChecker:
     """子检测器：敏感路径访问检测（从 L2 搬入）
 
@@ -373,6 +507,11 @@ class SensitivePathChecker:
             """任一扫描变体命中即算命中。"""
             return any(re.search(pattern, t) for t in path_scan_texts)
 
+        # 读写角色：解决 cp/ln/mv/install 只按整条命令判写导致的源/目标混淆。
+        # 解析失败/未知命令进 unknown，读写两侧都算，保持保守。
+        roles_read, roles_write, roles_unknown = _classify_shell_path_roles(scan_source)
+        role_known = bool(roles_read or roles_write or roles_unknown)
+
         for sp in self._get_sensitive_paths():
             raw_path = sp.path
             path = raw_path.lower()
@@ -461,6 +600,17 @@ class SensitivePathChecker:
                             path_match = True
 
             if path_match:
+                # 非 dir_del_only 的普通路径：按读源/写目标精确判定。
+                # 带内联正则的路径（如 ssh_host_rsa_key(?!\.pub)）保持原逻辑。
+                use_roles = role_known and "(" not in path and "?" not in path
+                read_hit = use_roles and any(
+                    _role_token_under_path(t, path)
+                    for t in roles_read + roles_unknown
+                )
+                write_hit = use_roles and any(
+                    _role_token_under_path(t, path)
+                    for t in roles_write + roles_unknown
+                )
                 # ssh-keygen 生成模式：-f 是写目标（生成新私钥），放行（不读已有私钥）。
                 # 读模式（-y 推导公钥 / -l 指纹 / -p 改密）不受此豁免，仍走 deny_both 拦。
                 if is_keygen_generate:
@@ -489,8 +639,10 @@ class SensitivePathChecker:
                 # read_only 路径：只拦截读取操作，写入/删除放行（如 /dev/random：
                 #   读取可耗尽熵池导致 TLS 阻塞（攻击向量），写入是投喂熵（增强安全））
                 if deny_mode == "deny_read":
-                    if is_write_op:
-                        continue  # 允许写入操作（如投喂熵池）
+                    if use_roles and not read_hit:
+                        continue  # 只出现在写目标里 → 允许写（如投喂熵池）
+                    if not use_roles and is_write_op:
+                        continue  # 无法解析角色时保持旧口径
                     return HeuristicResult(
                         hit=True,
                         matched_patterns=[sp.path],
@@ -527,8 +679,15 @@ class SensitivePathChecker:
                             ask_reason=_sensitive_ask_reason(sp),
                         )
                     continue  # 其余对目录级的读/写（mkdir/chmod/echo/ls/cat/解压/写目标位）放行
-                # 默认（无特殊标记）：只拦截写入/删除操作，只读访问放行
-                if not is_write_op:
+                # 默认（无特殊标记）：只拦截写入/删除操作，只读访问放行。
+                # 角色可解析时看该路径出现在写目标还是读源；解析不了才退回
+                # 整条命令的 is_write_op（保守）。
+                if use_roles and not write_hit:
+                    if read_hit:
+                        continue  # 只作为读源出现（cp/ln/install 源，cat 等）
+                    if not is_write_op:
+                        continue  # 未分类但整条命令不是写操作
+                elif not use_roles and not is_write_op:
                     continue  # 允许读取操作
                 return HeuristicResult(
                     hit=True,
