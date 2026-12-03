@@ -1333,6 +1333,22 @@ async function updateDenyMode(layer, cat, id, mode) {
     showToast(t('拦截模式已更新为 ', 'Interception mode updated to ') + denyModeLabel(mode));
   } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
 }
+async function updateAgentDenyMode(agentId, cat, r, mode) {
+  const fp = { value: r.value, pattern: r.pattern, keyword: r.keyword, path: r.path };
+  try {
+    state.agentRules = await apiPut('agents/rules/deny_mode', { agent_id: agentId, category: cat, ...fp, deny_mode: mode });
+    render_agents();
+    showToast(t('拦截模式已更新为 ', 'Interception mode updated to ') + denyModeLabel(mode));
+  } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
+}
+async function updateScenarioDenyMode(scenarioId, cat, r, mode) {
+  const fp = { value: r.value, pattern: r.pattern, keyword: r.keyword, path: r.path };
+  try {
+    state.scenarioRules = await apiPut('scenarios/rules/deny_mode', { scenario_id: scenarioId, category: cat, ...fp, deny_mode: mode });
+    render_scenarios();
+    showToast(t('拦截模式已更新为 ', 'Interception mode updated to ') + denyModeLabel(mode));
+  } catch (e) { showToast(t('操作失败: ', 'Operation failed: ') + e.message, 'error'); }
+}
 async function updateSkipL3(layer, cat, id, skip) {
   try {
     state.config = await apiPut('rules/skip_l3', { layer, category: cat, rule_id: id, skip_l3_on_disabled: skip });
@@ -1422,6 +1438,11 @@ function renderAgentRuleItem(agentId, catName, r) {
   const reasonLabel = r.reason || r.desc ? t('原因', 'Reason') : (r.lang ? t('语言', 'Language') : t('说明', 'Description'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${reasonLabel}: ${reasonDisplay || t('(无)', '(none)')}`;
   const delBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>` : '';
+  const denyModeSelect = r.path ? `<select class="ag-deny-select" onchange="updateAgentDenyMode('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},this.value)" ${r.enabled ? '' : 'disabled'}>
+      <option value="deny_write" ${(r.deny_mode || 'deny_write') === 'deny_write' ? 'selected' : ''}>${t('仅拦截写入', 'Block Write Only')}</option>
+      <option value="deny_read" ${(r.deny_mode || 'deny_write') === 'deny_read' ? 'selected' : ''}>${t('仅拦截读取', 'Block Read Only')}</option>
+      <option value="deny_both" ${(r.deny_mode || 'deny_write') === 'deny_both' ? 'selected' : ''}>${t('读写均拦截', 'Block Both')}</option>
+    </select>` : '';
   return `<div class="ag-rule-item" title="${escapeHtml(tooltip)}">
     <div class="ag-rule-body">
       <div class="ag-rule-tags">${tagLine}</div>
@@ -1429,7 +1450,7 @@ function renderAgentRuleItem(agentId, catName, r) {
       ${reasonDisplay ? `<div class="ag-rule-reason"><span class="ag-rule-field-label">${reasonLabel}:</span> ${escapeHtml(reasonDisplay)}</div>` : ''}
         ${r.id ? `<div class="ag-rule-id">ID: ${escapeHtml(r.id)}</div>` : ''}
     </div>
-    <div class="ag-rule-controls">${toggle(r.enabled, false, `toggleAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
+    <div class="ag-rule-controls">${denyModeSelect}${toggle(r.enabled, false, `toggleAgentRule('${agentId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
   </div>`;
 }
 async function toggleAgentRule(agentId, cat, r, en) {
@@ -1560,13 +1581,18 @@ function renderScenarioRuleItem(scenarioId, catName, r) {
   const patternLabel = r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${t('原因', 'Reason')}: ${reasonDisplay || t('(无)', '(none)')}`;
   const delBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>` : '';
+  const denyModeSelect = r.path ? `<select class="ag-deny-select" onchange="updateScenarioDenyMode('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},this.value)" ${r.enabled ? '' : 'disabled'}>
+      <option value="deny_write" ${(r.deny_mode || 'deny_write') === 'deny_write' ? 'selected' : ''}>${t('仅拦截写入', 'Block Write Only')}</option>
+      <option value="deny_read" ${(r.deny_mode || 'deny_write') === 'deny_read' ? 'selected' : ''}>${t('仅拦截读取', 'Block Read Only')}</option>
+      <option value="deny_both" ${(r.deny_mode || 'deny_write') === 'deny_both' ? 'selected' : ''}>${t('读写均拦截', 'Block Both')}</option>
+    </select>` : '';
   return `<div class="ag-rule-item" title="${escapeHtml(tooltip)}">
     <div class="ag-rule-body">
       <div class="ag-rule-tags">${tagLine}</div>
       <div class="ag-rule-pattern"><span class="ag-rule-field-label">${patternLabel}:</span> ${escapeHtml(patternDisplay)}</div>
       ${reasonDisplay ? `<div class="ag-rule-reason"><span class="ag-rule-field-label">${t('原因', 'Reason')}:</span> ${escapeHtml(reasonDisplay)}</div>` : ''}
     </div>
-    <div class="ag-rule-controls">${toggle(r.enabled, false, `toggleScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
+    <div class="ag-rule-controls">${denyModeSelect}${toggle(r.enabled, false, `toggleScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')},${!r.enabled})`)}${delBtn}</div>
   </div>`;
 }
 async function toggleScenarioRule(scenarioId, cat, r, en) {
