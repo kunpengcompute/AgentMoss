@@ -1383,7 +1383,9 @@ function render_agents() {
     const cats = agents[agentId] || {};
     html += `<div class="ag-card"><div class="ag-section-title">Agent: ${escapeHtml(agentId)}</div>`;
     const ordered = [
-      ...Object.keys(AGENT_CATEGORY_NAMES).filter(k => k in cats).map(k => [k, cats[k]]),
+      ...Object.keys(AGENT_CATEGORY_NAMES)
+        .filter(k => k in cats || k === 'extra_sensitive_paths')
+        .map(k => [k, cats[k] || { rules: [], category_enabled: true }]),
       ...Object.entries(cats).filter(([k]) => !(k in AGENT_CATEGORY_NAMES)),
     ];
     for (const [catName, catData] of ordered) {
@@ -1415,7 +1417,7 @@ function renderAgentRuleItem(agentId, catName, r) {
   const reasonDisplay = r.reason || r.desc || r.lang || '';
   const tagLine = (r.builtin !== false ? `<span class="ag-badge ag-badge-builtin" title="${t('源码内置规则', 'Built-in source rule')}">${t('内置', 'Built-in')}</span>` : `<span class="ag-badge ag-badge-custom">${t('自定义', 'Custom')}</span>`)
     + (r.source_removed ? `<span class="ag-badge ag-badge-removed" title="${t('此规则已从默认规则集移除，仅作历史保留', 'This rule was removed from the default set and is kept as history')}">${t('已移除', 'Removed')}</span>` : '')
-    + (isValue ? '' : (riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '')));
+    + (isValue ? '' : (riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') + (r.path ? denyModeBadge(r.deny_mode) : '')));
   const patternLabel = isValue ? t('白名单', 'Whitelist') : (r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule')));
   const reasonLabel = r.reason || r.desc ? t('原因', 'Reason') : (r.lang ? t('语言', 'Language') : t('说明', 'Description'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${reasonLabel}: ${reasonDisplay || t('(无)', '(none)')}`;
@@ -1458,14 +1460,25 @@ async function deleteAgentRule(agentId, cat, r) {
     render_agents();
   } catch (e) { showToast(String(e), 'error'); }
 }
+function sensitivePathFormBody() {
+  return `<input class="ag-input" id="ar-path" placeholder="${t('敏感路径（如 /home/sandbox/secret）', 'Sensitive path (e.g. /home/sandbox/secret)')}" style="width:100%;margin-bottom:8px">
+    <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" value="high" style="width:100%;margin-bottom:8px">
+    <select class="ag-input" id="ar-deny_mode" style="width:100%">
+      <option value="deny_write">${t('只拦写（deny_write）', 'Deny write only (deny_write)')}</option>
+      <option value="deny_read">${t('只拦读（deny_read）', 'Deny read only (deny_read)')}</option>
+      <option value="deny_both">${t('读写都拦（deny_both）', 'Deny read and write (deny_both)')}</option>
+    </select>`;
+}
 function showAddAgentRuleModal(agentId, cat) {
   const isValueCat = cat === 'builtin_safe_action_types' || cat === 'builtin_safe_skills';
+  const isSensitivePathCat = cat === 'extra_sensitive_paths';
   const body = isValueCat
     ? `<input class="ag-input" id="ar-value" placeholder="${t('值（前缀尾随 - 或精确工具名）', 'Value (prefix/suffix - or exact tool name)')}" style="width:100%">`
-    : `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
-       <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" style="width:100%">`;
+    : (isSensitivePathCat ? sensitivePathFormBody()
+      : `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
+       <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" style="width:100%">`);
   openModal(t('新增 ', 'Add ') + agentId + ' / ' + cat + t(' 规则', ' rule'), body, true);
-  currentModalAction = { type: 'agent_rule', agentId, cat, isValueCat };
+  currentModalAction = { type: 'agent_rule', agentId, cat, isValueCat, isSensitivePathCat };
 }
 
 // ===== 场景定制规则页 =====
@@ -1498,7 +1511,9 @@ function render_scenarios() {
     const disabledTypes = (policies[scenarioId] || {}).disabled_risk_types || [];
     html += `<div class="ag-card"><div class="ag-section-title">${t('场景', 'Scenario')}: ${escapeHtml(scenarioId)}</div>`;
     const ordered = [
-      ...Object.keys(AGENT_CATEGORY_NAMES).filter(k => k in cats).map(k => [k, cats[k]]),
+      ...Object.keys(AGENT_CATEGORY_NAMES)
+        .filter(k => k in cats || k === 'extra_sensitive_paths')
+        .map(k => [k, cats[k] || { rules: [], category_enabled: true }]),
       ...Object.entries(cats).filter(([k]) => !(k in AGENT_CATEGORY_NAMES)),
     ];
     for (const [catName, catData] of ordered) {
@@ -1541,7 +1556,7 @@ function renderScenarioRuleItem(scenarioId, catName, r) {
   const tagLine = (r.builtin !== false ? `<span class="ag-badge ag-badge-builtin" title="${t('源码内置规则', 'Built-in source rule')}">${t('内置', 'Built-in')}</span>` : `<span class="ag-badge ag-badge-custom">${t('自定义', 'Custom')}</span>`)
     + (r.source_removed ? `<span class="ag-badge ag-badge-removed" title="${t('此规则已从默认规则集移除，仅作历史保留', 'This rule was removed from the default set and is kept as history')}">${t('已移除', 'Removed')}</span>` : '')
     + (policyDisabled ? `<span class="ag-badge ag-badge-policy" title="${t('该规则仍会命中，但本场景 policy 的 disabled_risk_types 会在最终判定放行（最终 Allow）', 'This rule still matches, but the scenario policy disabled_risk_types overrides the final decision to Allow')}">${t('客户策略放行', 'Customer policy allows')}</span>` : '')
-    + (r.pattern ? riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') : '');
+    + ((r.pattern || r.path) ? riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') + (r.path ? denyModeBadge(r.deny_mode) : '') : '');
   const patternLabel = r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${t('原因', 'Reason')}: ${reasonDisplay || t('(无)', '(none)')}`;
   const delBtn = (r.builtin === false || r.source_removed) ? `<button class="ag-btn ag-btn-ghost ag-btn-sm" onclick="deleteScenarioRule('${scenarioId}','${catName}',${JSON.stringify(r).replace(/"/g,'&quot;')})">${t('删除', 'Delete')}</button>` : '';
@@ -1583,10 +1598,12 @@ async function deleteScenarioRule(scenarioId, cat, r) {
   } catch (e) { showToast(String(e), 'error'); }
 }
 function showAddScenarioRuleModal(scenarioId, cat) {
-  const body = `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
+  const isSensitivePathCat = cat === 'extra_sensitive_paths';
+  const body = isSensitivePathCat ? sensitivePathFormBody()
+    : `<input class="ag-input" id="ar-pattern" placeholder="${t('正则/关键词/路径', 'Regex/keyword/path')}" style="width:100%;margin-bottom:8px">
      <input class="ag-input" id="ar-risk_level" placeholder="risk_level (high/medium/...)" style="width:100%">`;
   openModal(t('新增场景规则 ', 'Add scenario rule ') + scenarioId + ' / ' + cat, body, true);
-  currentModalAction = { type: 'scenario_rule', scenarioId, cat };
+  currentModalAction = { type: 'scenario_rule', scenarioId, cat, isSensitivePathCat };
 }
 
 // ===== L3 Skills 页 =====
@@ -2170,11 +2187,16 @@ async function submitModal() {
       });
       showToast(t('Skill 已添加', 'Skill added'));
     } else if (currentModalAction.type === 'agent_rule') {
-      const { agentId, cat, isValueCat } = currentModalAction;
+      const { agentId, cat, isValueCat, isSensitivePathCat } = currentModalAction;
       const payload = { agent_id: agentId, category: cat };
       if (isValueCat) {
         payload.value = el('ar-value').value.trim();
         if (!payload.value) { showToast(t('值不能为空', 'Value cannot be empty'), 'error'); return; }
+      } else if (isSensitivePathCat) {
+        payload.path = el('ar-path').value.trim();
+        if (!payload.path) { showToast(t('敏感路径不能为空', 'Sensitive path cannot be empty'), 'error'); return; }
+        payload.risk_level = el('ar-risk_level').value.trim() || 'high';
+        payload.deny_mode = el('ar-deny_mode').value;
       } else {
         payload.pattern = el('ar-pattern').value.trim();
         payload.risk_level = el('ar-risk_level').value.trim() || undefined;
@@ -2182,11 +2204,18 @@ async function submitModal() {
       state.agentRules = await apiPost('agents/rules', payload);
       showToast(t('Agent 规则已添加', 'Agent rule added'));
     } else if (currentModalAction.type === 'scenario_rule') {
-      const { scenarioId, cat } = currentModalAction;
+      const { scenarioId, cat, isSensitivePathCat } = currentModalAction;
       const payload = { scenario_id: scenarioId, category: cat };
-      payload.pattern = el('ar-pattern').value.trim();
-      if (!payload.pattern) { showToast(t('规则不能为空', 'Rule cannot be empty'), 'error'); return; }
-      payload.risk_level = el('ar-risk_level').value.trim() || undefined;
+      if (isSensitivePathCat) {
+        payload.path = el('ar-path').value.trim();
+        if (!payload.path) { showToast(t('敏感路径不能为空', 'Sensitive path cannot be empty'), 'error'); return; }
+        payload.risk_level = el('ar-risk_level').value.trim() || 'high';
+        payload.deny_mode = el('ar-deny_mode').value;
+      } else {
+        payload.pattern = el('ar-pattern').value.trim();
+        if (!payload.pattern) { showToast(t('规则不能为空', 'Rule cannot be empty'), 'error'); return; }
+        payload.risk_level = el('ar-risk_level').value.trim() || undefined;
+      }
       state.scenarioRules = await apiPost('scenarios/rules', payload);
       showToast(t('场景规则已添加', 'Scenario rule added'));
     }
