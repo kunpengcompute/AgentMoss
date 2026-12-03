@@ -52,6 +52,14 @@ def test_no_raw_agent_fields_in_template():
         assert f"${{r.{field}" not in script, f"{field} 仍有未转义的裸插值"
 
 
+def test_detail_values_and_raw_json_are_escaped():
+    """详情抽屉里的 action_detail / reason / moss_response 都来自调用方，必须转义。"""
+    script = _script_block()
+    assert "function _detailVal" in script
+    assert "escapeHtml(String(v))" in script
+    assert "escapeHtml(JSON.stringify(d.moss_response" in script
+
+
 # ----------------------------------------------------------------------
 # 安全响应头
 # ----------------------------------------------------------------------
