@@ -125,6 +125,17 @@ def test_recent_table_shows_reason_column():
     assert "escapeHtml(r.reason" in DASHBOARD_HTML
 
 
+def test_source_and_status_badges_are_wired_up():
+    """P1-lite：Reason 列前显示 Source 和异常状态，不新增列。"""
+    assert "function sourceBadge(" in DASHBOARD_HTML
+    assert "function statusBadges(" in DASHBOARD_HTML
+    assert "ag-source-badge" in DASHBOARD_HTML
+    assert "ag-status-badge" in DASHBOARD_HTML
+    assert "${sourceBadge(r)}${statusBadges(r)}" in DASHBOARD_HTML
+    for label in ("heuristic", "logic_rule", "formal_engine", "whitelist_bypass", "customer_policy"):
+        assert label in DASHBOARD_HTML, label
+
+
 def test_builtin_column_widths_are_code_defaults():
     """客户当前调好的列宽已固化为代码级默认值（新浏览器/新部署直接使用）。"""
     assert (
