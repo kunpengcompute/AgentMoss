@@ -543,6 +543,8 @@ table.select-mode .col-check { display:table-cell; width:34px; min-width:34px; }
 .ag-modal-reason { margin-top:10px; font-size:12px; color:var(--text); line-height:1.5; word-break:break-word; }
 .ag-detail-btn { padding:2px 8px; border-radius:5px; border:1px solid var(--border); background:transparent; color:var(--muted); font-size:11px; cursor:pointer; white-space:nowrap; margin-left:6px; }
 .ag-detail-btn:hover { color:var(--accent); border-color:var(--accent); }
+.ag-detail-link { color:var(--accent); font-size:12px; text-decoration:none; white-space:nowrap; cursor:pointer; }
+.ag-detail-link:hover { text-decoration:underline; }
 #detail-modal .ag-modal-box { width:min(980px, 92vw); min-width:0; max-height:88vh; }
 .detail-content { overflow:auto; max-height:calc(88vh - 64px); }
 .detail-section { margin-top:14px; }
@@ -665,6 +667,7 @@ table.select-mode .col-check { display:table-cell; width:34px; min-width:34px; }
         <th class="sortable" data-sort="risk_level" data-i18n="risk">Risk</th>
         <th class="sortable" data-sort="analysis_duration_ms" data-i18n="latency">Latency</th>
         <th class="sortable" data-sort="reason" data-i18n="reason">Reason</th>
+        <th data-i18n="detail">Detail</th>
         <th data-i18n="action">Action</th>
       </tr></thead><tbody id="recent-table"></tbody></table>
     </div>
@@ -1370,7 +1373,7 @@ function updateRecent(data, force) {
   _lastRecentKey = key;
   _currentPageRows = data.slice();           // 复制时读这份原始数据，不读 DOM
 
-  const cols = _selectMode !== 'none' ? 11 : 10;
+  const cols = _selectMode !== 'none' ? 12 : 11;
   if (!data.length) {
     tb.innerHTML = `<tr><td colspan="${cols}" class="empty">${escapeHtml(tr('noToolCalls'))}</td></tr>`;
     updateCopyBar();
@@ -1388,7 +1391,8 @@ function updateRecent(data, force) {
       <td>${r.risk_level ? badge(r.risk_level) : '-'}</td>
       <td style="font-size:12px;color:var(--muted)">${r.analysis_duration_ms||0}ms</td>
       <td class="reason-cell" title="${escapeHtml(r.reason||'')}">${escapeHtml(r.reason||'-')}</td>
-      <td>${parseChainGraphFromRow(r) ? `<button class="ag-chain-btn" data-chain="${idx}">${escapeHtml(tr('viewChain'))}</button>` : ''}<button class="ag-detail-btn" data-detail="${idx}">${escapeHtml(tr('detail'))}</button></td>
+      <td><a href="#" class="ag-detail-link" data-detail="${idx}">${escapeHtml(tr('detail'))}</a></td>
+      <td>${parseChainGraphFromRow(r) ? `<button class="ag-chain-btn" data-chain="${idx}">${escapeHtml(tr('viewChain'))}</button>` : ''}</td>
     </tr>
   `).join('');
   // 勾选状态跨刷新保留（重建后按 _selectedIds 还原，这里只负责绑定事件）
@@ -2002,6 +2006,7 @@ const _detailTb = document.getElementById('recent-table');
 if (_detailTb) _detailTb.addEventListener('click', function(ev) {
   const btn = ev.target && ev.target.closest ? ev.target.closest('[data-detail]') : null;
   if (!btn) return;
+  ev.preventDefault();
   const i = Number(btn.getAttribute('data-detail'));
   if (_currentPageRows[i]) openDetailModal(_currentPageRows[i]);
 });
