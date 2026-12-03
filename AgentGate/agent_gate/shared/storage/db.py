@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     confidence      INTEGER DEFAULT 0,
     analysis_duration_ms REAL DEFAULT 0,
     moss_response   TEXT DEFAULT '{}',
+    storage_degraded INTEGER DEFAULT 0,
     called_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(session_id, seq)
 );
@@ -113,6 +114,13 @@ class Database:
         conn = self._get_connection()
         with self._write_lock:
             conn.executescript(_SCHEMA_SQL)
+            # 迁移：老库补 storage_degraded（记录写库时是否被存储降级）。
+            try:
+                conn.execute(
+                    "ALTER TABLE tool_calls ADD COLUMN storage_degraded INTEGER DEFAULT 0"
+                )
+            except sqlite3.OperationalError:
+                pass  # 列已存在
             conn.commit()
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:

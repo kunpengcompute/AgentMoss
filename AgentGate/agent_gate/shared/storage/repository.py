@@ -180,8 +180,9 @@ class Repository:
                 """INSERT INTO tool_calls
                    (session_id, seq, tool_name, command, description, cwd,
                     action_type, action_detail, decision, risk_level, risk_type,
-                    violated_layers, reason, confidence, analysis_duration_ms, moss_response)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    violated_layers, reason, confidence, analysis_duration_ms,
+                    moss_response, storage_degraded)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     seq,
@@ -199,6 +200,7 @@ class Repository:
                     moss_result.get("confidence", 0),
                     moss_result.get("analysis_duration_ms", 0),
                     json.dumps(moss_result, ensure_ascii=False),
+                    int(degraded),
                 ),
             )
             conn.commit()

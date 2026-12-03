@@ -873,7 +873,8 @@ const I18N = {
   detailSessionCwd: ['Session CWD', '会话 CWD'],
   detailOs: ['OS', '操作系统'],
   detailL3Outcome: ['L3 Outcome', 'L3 结局'],
-  detailDegraded: ['Degraded', '降级'],
+  detailDegraded: ['Degraded', 'L3 降级'],
+  detailStorageDegraded: ['Storage Degraded', '存储降级'],
   detailAsk: ['Ask Recommended', '建议确认'],
   detailAskReason: ['Ask Reason', '建议确认原因'],
   detailCopyJson: ['Copy Detail JSON', '复制详情 JSON'],
@@ -1928,6 +1929,7 @@ function buildDetailPayload(row) {
     ask_reason: resp.ask_reason || '',
     action_desc: resp.action_desc || '',
     policy: resp.policy || '',
+    storage_degraded: !!row.storage_degraded,
     moss_response: resp,
   };
 }
@@ -1960,6 +1962,7 @@ function openDetailModal(row) {
     + _detailKv(tr('layersLabel'), d.violated_layers)
     + _detailKv(tr('detailL3Outcome'), d.l3_outcome)
     + _detailKv(tr('detailDegraded'), d.degraded)
+    + _detailKv(tr('detailStorageDegraded'), d.storage_degraded ? 'true' : 'false')
     + _detailKv(tr('detailAsk'), d.ask_recommended ? 'true' : 'false')
     + _detailKv(tr('detailAskReason'), d.ask_reason)
     + _detailKv(tr('reason'), d.reason)
@@ -2058,7 +2061,13 @@ function buildCopyPayload(rows, fmt) {
         violated_layers: parseLayers(r.violated_layers),
         confidence: r.confidence ?? null,
         analysis_duration_ms: r.analysis_duration_ms ?? null,
-        reason: r.reason ?? null,
+        // reason 优先用 moss_response 的完整版；tool_calls.reason 会被存储截断。
+        reason: resp.reason || r.reason || null,
+        source: resp.source ?? '',
+        action_desc: resp.action_desc ?? '',
+        ask_recommended: !!resp.ask_recommended,
+        ask_reason: resp.ask_reason ?? '',
+        storage_degraded: !!r.storage_degraded,
         session_context: {
           user_prompt: r.user_prompt ?? null,
           os_type: r.os_type ?? null,
@@ -2074,6 +2083,7 @@ function buildCopyPayload(rows, fmt) {
     'Time','Agent','Session','Tool','Command','Decision','Risk','Latency','Reason',
     'Risk Type','Violated Layers','Action Detail','User Prompt','CWD','Session CWD',
     'OS','Degraded','L3 Outcome','Attack Chain','Attack Chain JSON',
+    'Source','Ask Recommended','Ask Reason','Action Desc','Storage Degraded',
   ].join('\t');
   const lines = rows.map(r => {
     const resp = parseMossResponse(r);
@@ -2087,7 +2097,7 @@ function buildCopyPayload(rows, fmt) {
       r.decision || '-',
       r.risk_level || '-',
       Math.round(r.analysis_duration_ms || 0) + 'ms',
-      r.reason || '-',
+      resp.reason || r.reason || '-',
       r.risk_type || '-',
       formatViolatedLayers(r.violated_layers),
       r.action_detail || '-',
@@ -2099,6 +2109,11 @@ function buildCopyPayload(rows, fmt) {
       resp.l3_outcome || '-',
       formatAttackChain(chain),
       chain ? JSON.stringify(chain) : '-',
+      resp.source || '-',
+      resp.ask_recommended ? 'true' : 'false',
+      resp.ask_reason || '-',
+      resp.action_desc || '-',
+      r.storage_degraded ? 'true' : 'false',
     ].map(cell).join('\t');
   });
   return [header, ...lines].join('\n');
