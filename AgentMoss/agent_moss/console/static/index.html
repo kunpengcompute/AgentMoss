@@ -701,8 +701,8 @@ function render_overview() {
         <div class="ag-stat-card"><div class="label">${t('L1 规则启用', 'L1 Rules Enabled')}</div><div class="value">${countEnabled(state.config.L1_rules, 'L1_heuristic')}/${countRules(state.config.L1_rules)}</div></div>
         <div class="ag-stat-card"><div class="label">${t('L2 规则启用', 'L2 Rules Enabled')}</div><div class="value">${countEnabledL2()}/${countRulesL2()}</div></div>
         <div class="ag-stat-card"><div class="label">${t('L3 Skills 启用', 'L3 Skills Enabled')}</div><div class="value">${countEnabledSkills(state.config.L3_skills, 'L3_llm_analysis')}/${countSkills(state.config.L3_skills)}</div></div>
-        <div class="ag-stat-card"><div class="label">${t('Agent 定制规则', 'Agent custom rules')}</div><div class="value">${countRules(state.agentRules?.agents || {})}</div></div>
-        <div class="ag-stat-card"><div class="label">${t('场景定制规则', 'Scenario custom rules')}</div><div class="value">${(state.scenarioRules?.scenarios ? countRules(state.scenarioRules.scenarios) : 0)}</div></div>
+        <div class="ag-stat-card"><div class="label">${t('Agent 定制规则', 'Agent custom rules')}</div><div class="value">${countPartitionedRules(state.agentRules?.agents || {})}</div></div>
+        <div class="ag-stat-card"><div class="label">${t('场景定制规则', 'Scenario custom rules')}</div><div class="value">${countPartitionedRules(state.scenarioRules?.scenarios || {})}</div></div>
       </div>
       <div style="font-size:11px;color:var(--ag-text-secondary);margin-top:6px">
         ${t('说明：LTL 时序规则属 L2（开关在 L2 页）；Agent/场景为按 id 分区的定制规则，有独立总开关。', 'Note: LTL timing rules belong to L2 (toggle on L2 page); Agent/Scenario are id-partitioned custom rules with their own master switches.')}
@@ -834,6 +834,12 @@ function platformBar() {
   </div>`;
 }
 function countRules(lr) { if (!lr) return 0; return Object.values(lr).reduce((s, c) => s + platformFilteredRules(c.rules).length, 0); }
+// Agent/场景规则是「id → 类别 → {rules}」两层结构；概览必须先按 id 展开，
+// 再按类别计数。直接对 id 层调用 countRules 会读到 c.rules=undefined → 恒为 0。
+function countPartitionedRules(partitions) {
+  if (!partitions) return 0;
+  return Object.values(partitions).reduce((s, cats) => s + countRules(cats), 0);
+}
 // 统计"启用"的规则数，口径与后端执行一致：层级开 && 大类开 && 单条规则开。
 // layerKey 为层级总开关（如 L1_heuristic），关闭时返回 0。
 function countEnabled(lr, layerKey) {
