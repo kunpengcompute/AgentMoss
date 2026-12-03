@@ -415,6 +415,7 @@ tr:hover { background:#F5F5F7; }
 .ag-source-badge.src-l3 { background:rgba(0,122,255,.08); color:var(--accent); border-color:rgba(0,122,255,.2); }
 .ag-source-badge.src-allow { background:rgba(52,199,89,.10); color:var(--green); border-color:rgba(52,199,89,.2); }
 .ag-source-badge.src-degraded { background:rgba(255,149,0,.12); color:var(--orange); border-color:rgba(255,149,0,.25); }
+.ag-source-badge.src-legacy { border-style:dashed; }
 .ag-status-badge { display:inline-block; margin-left:4px; padding:1px 6px; border-radius:8px; font-size:10px; font-weight:600; background:rgba(255,149,0,.12); color:var(--orange); border:1px solid rgba(255,149,0,.25); cursor:help; }
 .ag-status-badge.ask { background:rgba(64,158,255,.12); color:#409eff; border-color:rgba(64,158,255,.25); }
 .agents { padding:0 24px 20px; }
@@ -881,6 +882,13 @@ const I18N = {
   detailL3Outcome: ['L3 Outcome', 'L3 结局'],
   detailDegraded: ['Degraded', 'L3 降级'],
   detailStorageDegraded: ['Storage Degraded', '存储降级'],
+  detailEvidence: ['Evidence', '证据'],
+  detailLine: ['Line', '行'],
+  detailColumn: ['Column', '列'],
+  detailRule: ['Rule', '规则'],
+  detailPattern: ['Pattern', '模式'],
+  detailScanned: ['Scanned bytes', '已扫描字节'],
+  detailTruncated: ['Truncated', '已截断'],
   detailAsk: ['Ask Recommended', '建议确认'],
   detailAskReason: ['Ask Reason', '建议确认原因'],
   detailCopyJson: ['Copy Detail JSON', '复制详情 JSON'],
@@ -1322,17 +1330,41 @@ function layerBadges(r) {
   }).join('');
 }
 
+function legacyBadge(label, title, cls) {
+  return `<span class="ag-source-badge src-legacy${cls || ''}" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`;
+}
+
 function evidenceBadges(r) {
   const resp = parseMossResponse(r);
+  const src = String(resp.source || '');
+  const reason = String(r.reason || '');
   // Deny 优先精确层号；没有层号（如 fail_closed）才退回 source 徽标。
   if (String(r.decision) === 'Deny') {
     const layers = layerBadges(r);
     if (layers) return layers;
     // 网关/L3 降级类没有业务层号，交给 statusBadges 显示 fail_closed/降级，
     // 避免同一行出现两个“降级”。
-    if (_srcDegraded(String(resp.source || ''))) return '';
+    if (_srcDegraded(src)) return '';
+    if (src) return sourceBadge(r, resp);
+    // 旧记录（AgentMoss 0.17.50 之前）没有 source：能确定的按已知字段推断，
+    // 推断标签用虚线 + tooltip 明确标注，不冒充原始 source。
+    if (String(r.risk_type || '') === 'service_unavailable' || /unavailable/i.test(reason)) {
+      return legacyBadge('fail_closed', '旧记录推断：AgentMoss 不可用，按 fail-closed 拒绝（原记录未返回 source）', ' src-degraded');
+    }
+    return legacyBadge('历史', '旧记录（AgentMoss 0.17.50 之前）未返回 source，无法确定判定层');
   }
-  return sourceBadge(r, resp);
+  if (src) return sourceBadge(r, resp);
+  // 旧 Allow 记录：能依据 reason / l3_outcome 判断的，给推断标签。
+  if (reason.startsWith('安全的只读 bash 命令')) {
+    return legacyBadge(tr('srcWhitelist'), '旧记录推断：只读白名单命令（原记录未返回 source）', ' src-allow');
+  }
+  if (String(resp.l3_outcome || '') === 'ok') {
+    return legacyBadge('L3 放行', '旧记录推断：L3 返回 ok（原记录未返回 source）', ' src-l3');
+  }
+  if (reason.includes('跳过 LLM 分析')) {
+    return legacyBadge('只读放行', '旧记录推断：只读操作跳过 L3（原记录未返回 source）');
+  }
+  return legacyBadge('历史', '旧记录（AgentMoss 0.17.50 之前）未返回 source，无法确定判定层');
 }
 
 function statusBadges(r) {
@@ -2048,6 +2080,7 @@ function buildDetailPayload(row) {
     action_desc: resp.action_desc || '',
     policy: resp.policy || '',
     storage_degraded: !!row.storage_degraded,
+    evidence: Array.isArray(resp.evidence) ? resp.evidence : [],
     moss_response: resp,
   };
 }
@@ -2095,6 +2128,30 @@ function openDetailModal(row) {
     + _detailKv(tr('detailActionDesc'), d.action_desc)
     + '</div><div class="detail-section"><h4>' + escapeHtml(tr('command')) + '</h4><pre class="detail-pre">' + _detailVal(d.command).replace(/^<span class="detail-empty">.*<\/span>$/, '') + '</pre></div>'
     + '<div class="detail-section"><h4>' + escapeHtml(tr('detailActionDetail')) + '</h4><pre class="detail-pre">' + _detailVal(d.action_detail).replace(/^<span class="detail-empty">.*<\/span>$/, '') + '</pre></div></div>');
+
+  const ev = d.evidence || [];
+  if (ev.length) {
+    let eh = '<div class="detail-section"><h4>' + escapeHtml(tr('detailEvidence')) + '</h4>';
+    ev.forEach((e, i) => {
+      const meta = [];
+      if (e.field) meta.push(String(e.field));
+      if (e.line != null) meta.push(tr('detailLine') + ' ' + e.line);
+      if (e.column != null) meta.push(tr('detailColumn') + ' ' + e.column);
+      if (e.rule_id) meta.push(tr('detailRule') + ': ' + e.rule_id);
+      if (e.pattern) meta.push(tr('detailPattern') + ': ' + e.pattern);
+      if (e.precision) meta.push(String(e.precision));
+      eh += '<div class="detail-kv">' + _detailKv('#' + (i + 1), meta.join(' · ')) + '</div>';
+      if (e.snippet) eh += '<pre class="detail-pre">' + escapeHtml(String(e.snippet)) + '</pre>';
+    });
+    const first = ev[0] || {};
+    if (first.scanned_bytes != null || first.truncated != null) {
+      eh += '<div class="detail-empty">' + escapeHtml(
+        tr('detailScanned') + ': ' + (first.scanned_bytes ?? '-')
+        + ' · ' + tr('detailTruncated') + ': ' + (first.truncated ? 'true' : 'false')
+      ) + '</div>';
+    }
+    sections.push(eh + '</div>');
+  }
 
   sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailContext')) + '</h4><div class="detail-kv">'
     + _detailKv(tr('sessionLabel'), d.session_id)
@@ -2186,6 +2243,7 @@ function buildCopyPayload(rows, fmt) {
         ask_recommended: !!resp.ask_recommended,
         ask_reason: resp.ask_reason ?? '',
         storage_degraded: !!r.storage_degraded,
+        evidence: Array.isArray(resp.evidence) ? resp.evidence : [],
         session_context: {
           user_prompt: r.user_prompt ?? null,
           os_type: r.os_type ?? null,
@@ -2202,6 +2260,7 @@ function buildCopyPayload(rows, fmt) {
     'Risk Type','Violated Layers','Action Detail','User Prompt','CWD','Session CWD',
     'OS','Degraded','L3 Outcome','Attack Chain','Attack Chain JSON',
     'Source','Ask Recommended','Ask Reason','Action Desc','Storage Degraded',
+    'Evidence',
   ].join('\t');
   const lines = rows.map(r => {
     const resp = parseMossResponse(r);
@@ -2232,6 +2291,7 @@ function buildCopyPayload(rows, fmt) {
       resp.ask_reason || '-',
       resp.action_desc || '-',
       r.storage_degraded ? 'true' : 'false',
+      (Array.isArray(resp.evidence) && resp.evidence.length) ? JSON.stringify(resp.evidence) : '-',
     ].map(cell).join('\t');
   });
   return [header, ...lines].join('\n');

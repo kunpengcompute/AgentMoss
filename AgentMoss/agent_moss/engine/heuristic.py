@@ -84,6 +84,20 @@ def _merge_heuristic_hit(cur: HeuristicResult, new: HeuristicResult) -> Heuristi
     if not best.ask_reason and other.ask_reason \
             and _RISK_PRIORITY.get(other.risk_level, 0) == _RISK_PRIORITY.get(best.risk_level, 0):
         best.ask_reason = other.ask_reason
+    # 结构化证据同样合并（只追加，不覆盖）；上限与内容扫描一致。
+    if other.evidence:
+        seen = {
+            (e.get("line"), e.get("column"), e.get("rule_id"), e.get("pattern"))
+            for e in best.evidence
+        }
+        for e in other.evidence:
+            if len(best.evidence) >= 5:
+                break
+            key = (e.get("line"), e.get("column"), e.get("rule_id"), e.get("pattern"))
+            if key in seen:
+                continue
+            seen.add(key)
+            best.evidence.append(e)
     return best
 
 
