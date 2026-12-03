@@ -31,11 +31,13 @@ from ..infra.runtime_config import (
     update_skill_category_enabled,
     get_agent_rules,
     update_agent_rule_enabled,
+    update_agent_rule_deny_mode,
     add_agent_rule,
     delete_agent_rule,
     update_agent_category_enabled,
     get_scenario_rules,
     update_scenario_rule_enabled,
+    update_scenario_rule_deny_mode,
     add_scenario_rule,
     delete_scenario_rule,
     update_scenario_category_enabled,
@@ -229,6 +231,16 @@ class AgentRuleToggle(BaseModel):
     enabled: bool
 
 
+class AgentRuleDenyMode(BaseModel):
+    agent_id: str
+    category: str
+    value: str | None = None
+    pattern: str | None = None
+    keyword: str | None = None
+    path: str | None = None
+    deny_mode: str
+
+
 class NewAgentRule(BaseModel):
     agent_id: str
     category: str
@@ -271,6 +283,16 @@ class ScenarioRuleToggle(BaseModel):
     keyword: str | None = None
     path: str | None = None
     enabled: bool
+
+
+class ScenarioRuleDenyMode(BaseModel):
+    scenario_id: str
+    category: str
+    value: str | None = None
+    pattern: str | None = None
+    keyword: str | None = None
+    path: str | None = None
+    deny_mode: str
 
 
 class NewScenarioRule(BaseModel):
@@ -669,6 +691,20 @@ def toggle_agent_rule(body: AgentRuleToggle):
     return {"agents": get_agent_rules(runtime)}
 
 
+@router.put("/api/agents/rules/deny_mode", dependencies=[Depends(auth_dependency)])
+def change_agent_rule_deny_mode(body: AgentRuleDenyMode):
+    """切换某 agent 某条敏感路径规则的 deny_mode（读/写/读写）。"""
+    if body.deny_mode not in ("deny_write", "deny_read", "deny_both"):
+        raise HTTPException(status_code=400, detail=f"无效的 deny_mode: {body.deny_mode}")
+    _ensure_agent_in_scope(body.agent_id)
+    fp = {k: v for k, v in {
+        "value": body.value, "pattern": body.pattern,
+        "keyword": body.keyword, "path": body.path,
+    }.items() if v is not None}
+    runtime = update_agent_rule_deny_mode(body.agent_id, body.category, fp, body.deny_mode)
+    return {"agents": get_agent_rules(runtime)}
+
+
 @router.post("/api/agents/rules", dependencies=[Depends(auth_dependency)])
 def create_agent_rule(body: NewAgentRule):
     """向某 agent 的某类别新增规则条目。"""
@@ -762,6 +798,22 @@ def toggle_scenario_rule(body: ScenarioRuleToggle):
         "keyword": body.keyword, "path": body.path,
     }.items() if v is not None}
     runtime = update_scenario_rule_enabled(body.scenario_id, body.category, fp, body.enabled)
+    enabled = _enabled_scenario_ids()
+    return {"scenarios": get_scenario_rules(runtime), "enabled": enabled,
+            "policies": _scenario_policies(enabled)}
+
+
+@router.put("/api/scenarios/rules/deny_mode", dependencies=[Depends(auth_dependency)])
+def change_scenario_rule_deny_mode(body: ScenarioRuleDenyMode):
+    """切换某场景某条敏感路径规则的 deny_mode（读/写/读写）。"""
+    if body.deny_mode not in ("deny_write", "deny_read", "deny_both"):
+        raise HTTPException(status_code=400, detail=f"无效的 deny_mode: {body.deny_mode}")
+    _ensure_scenario_in_scope(body.scenario_id)
+    fp = {k: v for k, v in {
+        "value": body.value, "pattern": body.pattern,
+        "keyword": body.keyword, "path": body.path,
+    }.items() if v is not None}
+    runtime = update_scenario_rule_deny_mode(body.scenario_id, body.category, fp, body.deny_mode)
     enabled = _enabled_scenario_ids()
     return {"scenarios": get_scenario_rules(runtime), "enabled": enabled,
             "policies": _scenario_policies(enabled)}
