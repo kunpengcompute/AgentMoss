@@ -4,6 +4,7 @@
 （AGENT_MOSS_CONSOLE_TOKEN 未设则本机免认证）。
 """
 
+import json
 import os
 from pathlib import Path
 
@@ -47,6 +48,7 @@ from ..infra.rules_mode import (
     get_rules_mode, is_builtin_only, is_runtime_config_disabled,
 )
 from ..infra.edition_scope import is_allowed
+from ..rules_loader import resolve_scenario_rules_file
 from ..engine.skill_engine import default_skills_dir
 from ..infra.token_stats import (
     get_token_stats,
@@ -711,6 +713,31 @@ def _enabled_scenario_ids() -> list[str]:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
+def _scenario_policies(scenario_ids: list[str]) -> dict:
+    """返回场景 rules.json 里的客户 policy（供 Console 标注“客户策略放行”）。
+
+    policy 不在 runtime_config 的 scenario_rules 分区里（那里只存规则开关），
+    所以从场景规则文件直接读取；读不到就跳过，不影响 Console 展示。
+    """
+    out: dict[str, dict] = {}
+    for sid in scenario_ids:
+        try:
+            path = resolve_scenario_rules_file(sid)
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — policy 读取失败不阻断 Console
+            continue
+        policy = data.get("policy") if isinstance(data, dict) else None
+        if not isinstance(policy, dict) or not policy:
+            continue
+        out[sid] = {
+            "disabled_risk_types": [str(x) for x in policy.get("disabled_risk_types", [])],
+            "allowed_read_paths": [str(x) for x in policy.get("allowed_read_paths", [])],
+            "allowed_delete_roots": [str(x) for x in policy.get("allowed_delete_roots", [])],
+            "disabled_rule_patterns": [str(x) for x in policy.get("disabled_rule_patterns", [])],
+        }
+    return out
+
+
 @router.get("/api/scenarios", dependencies=[Depends(auth_dependency)])
 def get_scenarios():
     """获取所有场景定制规则（含 enabled 状态，供 console 展示）。
@@ -721,9 +748,9 @@ def get_scenarios():
     all_scenarios = get_scenario_rules(_runtime_for_view())
     enabled = [sid for sid in _enabled_scenario_ids() if is_allowed("scenarios", sid)]
     if not enabled:
-        return {"scenarios": {}, "enabled": []}
+        return {"scenarios": {}, "enabled": [], "policies": {}}
     shown = {sid: all_scenarios[sid] for sid in enabled if sid in all_scenarios}
-    return {"scenarios": shown, "enabled": enabled}
+    return {"scenarios": shown, "enabled": enabled, "policies": _scenario_policies(enabled)}
 
 
 @router.put("/api/scenarios/rules/enabled", dependencies=[Depends(auth_dependency)])
@@ -735,7 +762,9 @@ def toggle_scenario_rule(body: ScenarioRuleToggle):
         "keyword": body.keyword, "path": body.path,
     }.items() if v is not None}
     runtime = update_scenario_rule_enabled(body.scenario_id, body.category, fp, body.enabled)
-    return {"scenarios": get_scenario_rules(runtime), "enabled": _enabled_scenario_ids()}
+    enabled = _enabled_scenario_ids()
+    return {"scenarios": get_scenario_rules(runtime), "enabled": enabled,
+            "policies": _scenario_policies(enabled)}
 
 
 @router.post("/api/scenarios/rules", dependencies=[Depends(auth_dependency)])
@@ -745,7 +774,9 @@ def create_scenario_rule(body: NewScenarioRule):
     rule = {k: v for k, v in body.model_dump().items()
             if k not in ("scenario_id", "category") and v is not None}
     runtime = add_scenario_rule(body.scenario_id, body.category, rule)
-    return {"scenarios": get_scenario_rules(runtime), "enabled": _enabled_scenario_ids()}
+    enabled = _enabled_scenario_ids()
+    return {"scenarios": get_scenario_rules(runtime), "enabled": enabled,
+            "policies": _scenario_policies(enabled)}
 
 
 @router.delete("/api/scenarios/rules", dependencies=[Depends(auth_dependency)])
@@ -757,7 +788,9 @@ def remove_scenario_rule(body: DeleteScenarioRule):
         "keyword": body.keyword, "path": body.path,
     }.items() if v is not None}
     runtime = delete_scenario_rule(body.scenario_id, body.category, fp)
-    return {"scenarios": get_scenario_rules(runtime), "enabled": _enabled_scenario_ids()}
+    enabled = _enabled_scenario_ids()
+    return {"scenarios": get_scenario_rules(runtime), "enabled": enabled,
+            "policies": _scenario_policies(enabled)}
 
 
 @router.put("/api/scenarios/categories/enabled", dependencies=[Depends(auth_dependency)])
@@ -765,7 +798,9 @@ def toggle_scenario_category(body: ScenarioCategoryToggle):
     """切换某场景某类别的整类开关（category_enabled）。"""
     _ensure_scenario_in_scope(body.scenario_id)
     runtime = update_scenario_category_enabled(body.scenario_id, body.category, body.enabled)
-    return {"scenarios": get_scenario_rules(runtime), "enabled": _enabled_scenario_ids()}
+    enabled = _enabled_scenario_ids()
+    return {"scenarios": get_scenario_rules(runtime), "enabled": enabled,
+            "policies": _scenario_policies(enabled)}
 
 
 # ==================== 配置 / env / reset ====================

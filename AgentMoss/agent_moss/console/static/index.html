@@ -136,6 +136,8 @@ body {
 .ag-badge-os { background: var(--ag-code-bg); color: var(--ag-text-secondary); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
 .ag-badge-inactive { background: rgba(255,149,0,.10); color: var(--ag-orange); font-size: 10px; padding: 1px 6px; border-radius: 3px; }
 .ag-badge-ask { background: rgba(64,158,255,.12); color: #409eff; font-size: 10px; padding: 1px 6px; border-radius: 3px; }
+.ag-badge-policy { background: rgba(52,199,89,.12); color: var(--ag-green); font-size: 10px; padding: 1px 6px; border-radius: 3px; border: 1px solid rgba(52,199,89,.3); }
+.ag-policy-note { margin: 6px 0 8px; padding: 8px 12px; border-left: 3px solid var(--ag-green); background: rgba(52,199,89,.08); font-size: 12px; color: var(--ag-text-secondary); line-height: 1.6; border-radius: 4px; }
 .ag-ask-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ag-text-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
 .ag-ask-toggle input { cursor: pointer; }
 /* 风险等级说明：两行徽章列等宽，说明文字起始位置对齐 */
@@ -1488,10 +1490,15 @@ function render_scenarios() {
     )}</div></div>`;
     return;
   }
+  const policies = resp.policies || {};
   let html = '';
   for (const scenarioId of Object.keys(scenarios)) {
     const cats = scenarios[scenarioId] || {};
+    const disabledTypes = (policies[scenarioId] || {}).disabled_risk_types || [];
     html += `<div class="ag-card"><div class="ag-section-title">${t('场景', 'Scenario')}: ${escapeHtml(scenarioId)}</div>`;
+    if (disabledTypes.length) {
+      html += `<div class="ag-policy-note">${t('客户策略放行：', 'Customer policy allows: ')}<b>${disabledTypes.map(x => riskTypeName(x)).join('、')}</b><br>${t('对应规则仍保留（用于通用判定/审计），但本场景最终判定为 Allow。', 'Matching rules remain for generic/audit use, but the final decision in this scenario is Allow.')}</div>`;
+    }
     const ordered = [
       ...Object.keys(AGENT_CATEGORY_NAMES).filter(k => k in cats).map(k => [k, cats[k]]),
       ...Object.entries(cats).filter(([k]) => !(k in AGENT_CATEGORY_NAMES)),
@@ -1521,8 +1528,10 @@ function render_scenarios() {
 function renderScenarioRuleItem(scenarioId, catName, r) {
   const patternDisplay = r.value || r.pattern || r.keyword || r.path || r.id || JSON.stringify(r).slice(0, 60);
   const reasonDisplay = r.reason || r.desc || r.lang || '';
+  const policyDisabled = (state.scenarioRules?.policies?.[scenarioId]?.disabled_risk_types || []).includes(r.risk_type);
   const tagLine = (r.builtin !== false ? `<span class="ag-badge ag-badge-builtin" title="${t('源码内置规则', 'Built-in source rule')}">${t('内置', 'Built-in')}</span>` : `<span class="ag-badge ag-badge-custom">${t('自定义', 'Custom')}</span>`)
     + (r.source_removed ? `<span class="ag-badge ag-badge-removed" title="${t('此规则已从默认规则集移除，仅作历史保留', 'This rule was removed from the default set and is kept as history')}">${t('已移除', 'Removed')}</span>` : '')
+    + (policyDisabled ? `<span class="ag-badge ag-badge-policy" title="${t('该规则仍会命中，但本场景 policy 的 disabled_risk_types 会在最终判定放行（最终 Allow）', 'This rule still matches, but the scenario policy disabled_risk_types overrides the final decision to Allow')}">${t('客户策略放行', 'Customer policy allows')}</span>` : '')
     + (r.pattern ? riskBadge(r.risk_level) + (r.risk_type ? riskTypeBadge(r.risk_type) : '') : '');
   const patternLabel = r.path ? t('敏感路径', 'Sensitive Path') : (r.keyword ? t('触发关键词', 'Trigger Keywords') : t('规则', 'Rule'));
   const tooltip = `${patternLabel}: ${patternDisplay}\n${t('原因', 'Reason')}: ${reasonDisplay || t('(无)', '(none)')}`;
