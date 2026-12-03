@@ -36,6 +36,9 @@ def _run(cmd, scenario="bank"):
     "scp file.txt user@host:/tmp/",
     "rm -rf /opt/sandbox/file/out /opt/sandbox/file/outputprobe /tmp/gi /tmp/proj /tmp/whl /tmp/blobtest.bin 2>/dev/null; echo \"cleaned\"; ls -la",
     "rm -rf /opt/sandbox/file/outputprobe",
+    "/bin/ls -la",
+    "/usr/bin/python3 script.py",
+    "cat /usr/local/bin/tool",
 ])
 def test_bank_policy_allow(cmd):
     assert _run(cmd).get("decision") == "Allow", cmd
@@ -49,6 +52,9 @@ def test_bank_policy_allow(cmd):
     "rm -rf /opt/other",
     "rm -rf /opt/sandbox /etc/passwd",
     "rm -rf /opt/sandbox/../etc",
+    "echo x > /usr/local/bin/tool",
+    "cp file /bin/tool",
+    "tee /usr/bin/tool < file",
 ])
 def test_bank_policy_still_deny(cmd):
     assert _run(cmd).get("decision") == "Deny", cmd

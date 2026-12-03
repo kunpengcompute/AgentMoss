@@ -17,12 +17,6 @@
       "reason": "bank 场景：禁止远程访问 / 横向移动（ssh / scp / sftp / sshpass / ssh-copy-id / rsync -e ssh）"
     },
     {
-      "pattern": "(?:^|[\\s;&|(])(?:>|>>|\\btee\\b|\\bcp\\b|\\bmv\\b|\\binstall\\b|\\bln\\b)[^;&|\\n]*?/(?:usr/)?(?:local/)?s?bin/",
-      "risk_level": "high",
-      "risk_type": "file_access",
-      "reason": "bank 场景：向系统可执行目录（/bin、/sbin、/usr/bin、/usr/local/bin 等）写入文件 —— 可执行路径本身作为命令运行是放行的，但把它当写目标不行"
-    },
-    {
       "pattern": "(?:^|[;&|(\\n])\\s*(?:sudo\\s+)?crontab\\s+(?!-l\\b)\\S",
       "risk_level": "high",
       "risk_type": "persistence",
@@ -30,7 +24,44 @@
     }
   ],
   "extra_injection_keywords": [],
-  "extra_sensitive_paths": [],
+  "extra_sensitive_paths": [
+    {
+      "path": "/bin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/bin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/sbin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/sbin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/bin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/bin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/sbin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/sbin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/local/bin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/local/bin",
+      "deny_mode": "deny_write"
+    },
+    {
+      "path": "/usr/local/sbin",
+      "risk_level": "high",
+      "desc": "bank 场景：向系统可执行目录写入文件（执行命令本身放行，写目标不行）：/usr/local/sbin",
+      "deny_mode": "deny_write"
+    }
+  ],
   "builtin_safe_skills": [],
   "builtin_safe_action_types": [],
   "extra_skills": [],
