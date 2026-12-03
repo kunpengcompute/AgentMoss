@@ -1109,6 +1109,10 @@ document.getElementById('filter-reset').addEventListener('click', _resetFilters)
 // ── 列宽拖动（与 OpenDesk 看板同类的交互）──────────────────────────────
 const COL_WIDTH_KEY = 'agentgate-calls-colwidths-v1';
 const COL_DEFAULT_KEY = 'agentgate-calls-colwidths-default-v1';
+// 代码级默认列宽（2026-12-03 按客户当前调好的状态固化）：
+// 顺序与表头一致（第 0 项是勾选框列，固定不拖）；新浏览器/新部署没有
+// localStorage 默认值时回退到这组宽度。
+const DEFAULT_COL_WIDTHS = [0, 82, 94, 163, 178, 374, 73, 73, 166, 351, 66, 101];
 let _defaultColWidths = [];
 let _colThs = [];
 let _resizeClickGuard = 0;
@@ -1178,7 +1182,7 @@ function _initColumnResize() {
     savedDefaults = saved;
     try { localStorage.setItem(COL_DEFAULT_KEY, JSON.stringify(savedDefaults)); } catch (e) { /* ignore */ }
   }
-  _defaultColWidths = ths.map((th, i) => Math.max(60, parseInt(savedDefaults[String(i)], 10) || th.offsetWidth));
+  _defaultColWidths = ths.map((th, i) => Math.max(60, parseInt(savedDefaults[String(i)], 10) || DEFAULT_COL_WIDTHS[i] || th.offsetWidth));
   ths.forEach((th, i) => {
     if (i === 0) return;  // 勾选框列不提供拖拽把手
     const resizer = document.createElement('span');
