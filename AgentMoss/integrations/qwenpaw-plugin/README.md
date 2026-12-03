@@ -17,10 +17,14 @@
 随后在仓库根目录执行：
 
 ```bash
-mkdir -p ~/.qwenpaw/plugins/agentmoss-gate
-cp -R ./AgentMoss/integrations/qwenpaw-plugin/. ~/.qwenpaw/plugins/agentmoss-gate/
-cp ~/.qwenpaw/plugins/agentmoss-gate/config.example.json \
-   ~/.qwenpaw/plugins/agentmoss-gate/config.json
+plugin_src=./AgentMoss/integrations/qwenpaw-plugin
+plugin_dir="$HOME/.qwenpaw/plugins/agentmoss-gate"
+mkdir -p "$plugin_dir"
+cp "$plugin_src/agentmoss_gate.py" "$plugin_src/plugin.json" \
+   "$plugin_src/config.example.json" "$plugin_dir/"
+if [ ! -e "$plugin_dir/config.json" ]; then
+  cp "$plugin_dir/config.example.json" "$plugin_dir/config.json"
+fi
 ```
 
 编辑安装目录中的 `config.json`，填写 AgentGate 地址和访问令牌。已有配置时保留原文件，按需要更新字段。

@@ -6,8 +6,9 @@ AgentMoss 帮助 AI Agent 在执行工具前检查命令、文件操作和脚本
 | --- | --- |
 | 在本机部署检测服务，发起第一次分析 | [快速开始](#快速开始) |
 | 在 Deep Agents 主代理和子代理中检查工具调用 | [接入 Deep Agents](AgentMoss/integrations/deepagents-plugin/README.md) |
-| 在 CubeSandbox 的 AIO 沙箱内检查命令和脚本 | [构建镜像、创建沙箱并运行命令](AgentMoss/integrations/cubesandbox/README.md) |
-| 让 Deep Agents 在 CubeSandbox 中执行工具 | [配置 AIO 后端](AgentMoss/integrations/deepagents-plugin/docs/cubesandbox.md) |
+| 在 CubeSandbox 沙箱内检查命令和脚本 | [构建镜像、创建沙箱并运行命令](AgentMoss/integrations/cubesandbox/README.md) |
+| 让 Deep Agents 在 CubeSandbox 中执行工具 | [配置沙箱工具后端](AgentMoss/integrations/deepagents-plugin/docs/cubesandbox.md) |
+| 测量规则拦截率和误报率 | [规则评测说明](AgentMoss/tests/cases/README.md) |
 
 ## 快速开始
 
@@ -31,7 +32,7 @@ uv venv --python 3.12 ./AgentGate/.venv
 uv pip install --python ./AgentGate/.venv/bin/python -e ./AgentGate
 ```
 
-如果主机通过内部镜像安装 Python 包，在运行安装命令的终端设置 `UV_DEFAULT_INDEX`，值为镜像的 Python Simple API 地址。
+如需从自建镜像安装 Python 包，在运行安装命令的终端将 `UV_DEFAULT_INDEX` 设为镜像的软件包索引地址。
 
 ### 启动两个服务
 
