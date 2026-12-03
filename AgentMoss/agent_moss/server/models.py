@@ -164,6 +164,10 @@ class AnalyzeResponse(BaseModel):
     reason: str = Field(..., description="Decision reason")
     risk_level: str = Field(default="low", description="low, medium, high, critical")
     risk_type: str = Field(default="", description="Risk type")
+    #: 判定来源：heuristic / logic_rule / llm / formal_engine /
+    #: customer_policy / llm_failure_fallback / gateway_fail_closed 等。
+    #: 看板用它区分“确定性规则拦的”与“L3 模型判的/没判完的”。
+    source: str = Field(default="", description="Decision source (heuristic/logic_rule/llm/...)")
     violated_layers: list[str] = Field(default_factory=list, description="Triggered detection layers")
     policy: str = Field(default="", description="Cerberus Policy TOML (when allowed)")
     violated_policy: str = Field(default="", description="Violated policy clause (when denied)")
