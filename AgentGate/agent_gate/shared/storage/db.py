@@ -72,6 +72,8 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_session_seq
     ON tool_calls(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_decision
     ON tool_calls(decision, called_at);
+CREATE INDEX IF NOT EXISTS idx_system_snapshots_tool_call
+    ON system_snapshots(tool_call_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_agent_status
     ON sessions(agent_id, status);
 """

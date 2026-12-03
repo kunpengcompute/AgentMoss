@@ -3,19 +3,75 @@
 All methods use the thread-safe Database singleton for SQLite access.
 """
 
+import gzip
+import hashlib
 import json
+import marshal
+import os
+import sqlite3
+import tempfile
 import time
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from loguru import logger
 
+from .archive import (
+    ArchiveBatchChanged,
+    TOOL_CALLS_PREFIX,
+    TOOL_CALLS_STAGE_PREFIX,
+    lock_archive_directory,
+    publish_tool_archive,
+    remove_abandoned_tool_archives,
+    sync_archive_directory,
+)
 from .db import Database, get_db
 from agent_gate.shared.instance_id import get_instance_id
 
 
 _STORAGE_STATUS_LOG_INTERVAL = 60.0
+_ARCHIVE_READ_BATCH_SIZE = 64
+
+
+def _archive_records(conn: sqlite3.Connection, rows: Iterable[sqlite3.Row]) -> Iterator[dict]:
+    for row in rows:
+        record = dict(row)
+        record["system_snapshots"] = [dict(snapshot) for snapshot in conn.execute(
+            "SELECT * FROM system_snapshots WHERE tool_call_id = ? ORDER BY id", (row["id"],),
+        )]
+        yield record
+
+
+def _read_archive_pages(conn: sqlite3.Connection, first_id: int, cutoff_id: int) -> Iterator[dict]:
+    while first_id <= cutoff_id:
+        with conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                "SELECT * FROM tool_calls WHERE id BETWEEN ? AND ? ORDER BY id LIMIT ?",
+                (first_id, cutoff_id, _ARCHIVE_READ_BATCH_SIZE),
+            )
+            records = list(_archive_records(conn, rows))
+        if not records:
+            break
+        first_id = records[-1]["id"] + 1
+        # Let SQLite checkpoint the WAL while the page is compressed.
+        yield from records
+
+
+def _archive_batch_digest(
+    records: Iterable[dict], output: gzip.GzipFile | None = None,
+) -> tuple[int, bytes]:
+    digest = hashlib.sha256()
+    count = 0
+    for count, record in enumerate(records, 1):
+        # Keep SQLite value types and ignore Python object identities in the fingerprint.
+        digest.update(marshal.dumps(record, 2))
+        if output is not None:
+            line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+            output.write(line.encode("utf-8"))
+    return count, digest.digest()
 
 
 class Repository:
@@ -594,63 +650,92 @@ class Repository:
         大内容 tool call 不能只按条数控制：如果主库字节仍超过 ``keep_bytes``，
         按平均记录大小下调保留条数，避免归档后马上就再次触发。
 
-        归档文件是 **JSONL + gzip**（一行一条记录），放在 ``<数据库目录>/archive/``
-        下，需要翻旧账时 ``zcat archive/xxx.jsonl.gz | grep ...`` 即可 —— 数据不丢，
-        只是不在主库里了。写完文件并落盘后才删主库行，调用方可随后 ``vacuum()``。
+        归档文件放在 ``<数据库目录>/archive/``。每行 JSONL 包含一条调用和它的
+        ``system_snapshots``。暂存文件落盘后才删主库行，调用方可随后 ``vacuum()``。
 
         返回 ``(归档条数, 文件路径)``。
         """
         if keep <= 0:
             return 0, ""
-        import gzip
-        import json as _json
-        from datetime import datetime as _dt
 
-        conn = self._db._get_connection()
-        with self._db._write_lock:
-            total = conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0]
-            if keep_bytes > 0 and total > 0:
-                db_bytes = self.get_storage_stats().get("dbBytes", 0)
-                if db_bytes > keep_bytes:
-                    avg = max(1, db_bytes // total)
-                    keep = min(keep, max(1, keep_bytes // avg))
-            if total <= keep:
-                return 0, ""
-            row = conn.execute(
-                "SELECT id FROM tool_calls ORDER BY id LIMIT 1 OFFSET ?",
-                (total - keep - 1,),
-            ).fetchone()
-            if row is None:
-                return 0, ""
-            cutoff_id = row[0]
-            rows = conn.execute(
-                "SELECT * FROM tool_calls WHERE id <= ? ORDER BY id", (cutoff_id,)
-            ).fetchall()
-            if not rows:
-                return 0, ""
+        archive_dir = self.archive_dir()
+        archive_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with lock_archive_directory(archive_dir) as archive_fd:
+            remove_abandoned_tool_archives(archive_dir)
+            conn = self._db._get_connection()
+            staged_path = None
+            published_path = None
+            try:
+                with conn:
+                    conn.execute("BEGIN")
+                    total = conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0]
+                    if keep_bytes > 0 and total > 0:
+                        db_bytes = self.get_storage_stats().get("dbBytes", 0)
+                        if db_bytes > keep_bytes:
+                            avg = max(1, db_bytes // total)
+                            keep = min(keep, max(1, keep_bytes // avg))
+                    if total <= keep:
+                        return 0, ""
+                    cutoff_id = conn.execute(
+                        "SELECT id FROM tool_calls ORDER BY id LIMIT 1 OFFSET ?",
+                        (total - keep - 1,),
+                    ).fetchone()[0]
+                    first_id = conn.execute("SELECT MIN(id) FROM tool_calls").fetchone()[0]
 
-            db_path = self._db._db_path
-            archive_dir = db_path.parent / "archive"
-            archive_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            stamp = _dt.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
-            file_path = archive_dir / f"tool_calls-{stamp}.jsonl.gz"
-            payload = "\n".join(_json.dumps(dict(r), ensure_ascii=False, default=str) for r in rows) + "\n"
-            # 0600：归档里同样是完整命令原文，不能跟随 umask 变成 0644
-            import os as _os
+                stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
+                file_path = archive_dir / f"{TOOL_CALLS_PREFIX}-{stamp}.jsonl.gz"
+                with tempfile.NamedTemporaryFile(
+                    dir=archive_dir, prefix=TOOL_CALLS_STAGE_PREFIX, suffix=".tmp", delete=False,
+                ) as staged:
+                    staged_path = Path(staged.name)
+                    with gzip.GzipFile(fileobj=staged, mode="wb", filename="") as output:
+                        staged_batch = _archive_batch_digest(_read_archive_pages(conn, first_id, cutoff_id), output)
+                    if staged_batch[0] != total - keep:
+                        raise ArchiveBatchChanged("archive batch changed during staging")
+                    staged.flush()
+                    os.fsync(staged.fileno())
 
-            fd = _os.open(file_path, _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL, 0o600)
-            with _os.fdopen(fd, "wb") as f:
-                f.write(gzip.compress(payload.encode("utf-8")))
-
-            # 文件落盘后才删主库
-            cur = conn.execute("DELETE FROM tool_calls WHERE id <= ?", (cutoff_id,))
-            deleted = cur.rowcount
-            conn.execute(
-                """UPDATE sessions SET tool_call_count = (
-                       SELECT COUNT(*) FROM tool_calls WHERE tool_calls.session_id = sessions.id
-                   )"""
-            )
-            conn.commit()
+                with self._db._write_lock, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    remaining = conn.execute(
+                        "SELECT COUNT(*) FROM tool_calls WHERE id > ?", (cutoff_id,),
+                    ).fetchone()[0]
+                    if remaining < keep:
+                        raise ArchiveBatchChanged("archive keep window changed during staging")
+                    rows = conn.execute("SELECT * FROM tool_calls WHERE id <= ? ORDER BY id", (cutoff_id,))
+                    if _archive_batch_digest(_archive_records(conn, rows)) != staged_batch:
+                        raise ArchiveBatchChanged("archive batch changed during staging")
+                    conn.execute(
+                        """DELETE FROM system_snapshots WHERE tool_call_id IN (
+                               SELECT id FROM tool_calls WHERE id <= ?
+                           )""", (cutoff_id,),
+                    )
+                    deleted = conn.execute("DELETE FROM tool_calls WHERE id <= ?", (cutoff_id,)).rowcount
+                    conn.execute(
+                        """UPDATE sessions SET tool_call_count = (
+                               SELECT COUNT(*) FROM tool_calls WHERE tool_calls.session_id = sessions.id
+                           )"""
+                    )
+                    publish_tool_archive(staged_path, file_path)
+                    published_path = file_path
+                    staged_path.unlink(missing_ok=True)
+                    staged_path = None
+                    if archive_fd is not None:
+                        sync_archive_directory(archive_dir, archive_fd)
+            except BaseException:
+                for path in (published_path, staged_path):
+                    if path is None:
+                        continue
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.exception("归档失败后无法清除文件: {}", path)
+                if published_path is not None and archive_fd is not None:
+                    try:
+                        os.fsync(archive_fd)
+                    except OSError:
+                        logger.exception("归档回滚后无法同步目录: {}", archive_dir)
+                raise
             return deleted, str(file_path)
 
     def cleanup_archives(self, max_bytes: int = 0, max_age_days: int = 0) -> dict:
@@ -658,39 +743,41 @@ class Repository:
         archive_dir = self.archive_dir()
         if not archive_dir.exists():
             return {"deleted": 0, "files": 0, "bytes": 0}
-        files = sorted(
-            (p for p in archive_dir.glob("*.jsonl.gz") if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
-        )
-        now = time.time()
-        removed = 0
-        if max_age_days > 0:
-            cutoff = now - max_age_days * 86400
-            for p in list(files):
-                try:
-                    if p.stat().st_mtime < cutoff:
+        with lock_archive_directory(archive_dir):
+            remove_abandoned_tool_archives(archive_dir)
+            files = sorted(
+                (p for p in archive_dir.glob("*.jsonl.gz") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+            )
+            now = time.time()
+            removed = 0
+            if max_age_days > 0:
+                cutoff = now - max_age_days * 86400
+                for p in list(files):
+                    try:
+                        if p.stat().st_mtime < cutoff:
+                            p.unlink()
+                            removed += 1
+                            files.remove(p)
+                    except OSError:
+                        continue
+            total = sum(p.stat().st_size for p in files if p.exists())
+            if max_bytes > 0:
+                for p in files:
+                    if total <= max_bytes:
+                        break
+                    try:
+                        size = p.stat().st_size
                         p.unlink()
+                        total -= size
                         removed += 1
-                        files.remove(p)
-                except OSError:
-                    continue
-        total = sum(p.stat().st_size for p in files if p.exists())
-        if max_bytes > 0:
-            for p in files:
-                if total <= max_bytes:
-                    break
-                try:
-                    size = p.stat().st_size
-                    p.unlink()
-                    total -= size
-                    removed += 1
-                except OSError:
-                    continue
-        return {
-            "deleted": removed,
-            "files": len([p for p in files if p.exists()]),
-            "bytes": max(0, total),
-        }
+                    except OSError:
+                        continue
+            return {
+                "deleted": removed,
+                "files": len([p for p in files if p.exists()]),
+                "bytes": max(0, total),
+            }
 
     def vacuum(self) -> None:
         """真正释放磁盘空间：DELETE 后必须 VACUUM，否则文件不会变小。"""
