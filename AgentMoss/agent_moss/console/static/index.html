@@ -138,6 +138,7 @@ body {
 .ag-badge-ask { background: rgba(64,158,255,.12); color: #409eff; font-size: 10px; padding: 1px 6px; border-radius: 3px; }
 .ag-badge-policy { background: rgba(52,199,89,.12); color: var(--ag-green); font-size: 10px; padding: 1px 6px; border-radius: 3px; border: 1px solid rgba(52,199,89,.3); }
 .ag-policy-note { margin: 6px 0 8px; padding: 8px 12px; border-left: 3px solid var(--ag-green); background: rgba(52,199,89,.08); font-size: 12px; color: var(--ag-text-secondary); line-height: 1.6; border-radius: 4px; }
+.ag-policy-note-inline { margin: 8px 0 10px; }
 .ag-ask-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ag-text-secondary); cursor: pointer; user-select: none; white-space: nowrap; }
 .ag-ask-toggle input { cursor: pointer; }
 /* 风险等级说明：两行徽章列等宽，说明文字起始位置对齐 */
@@ -1496,9 +1497,6 @@ function render_scenarios() {
     const cats = scenarios[scenarioId] || {};
     const disabledTypes = (policies[scenarioId] || {}).disabled_risk_types || [];
     html += `<div class="ag-card"><div class="ag-section-title">${t('场景', 'Scenario')}: ${escapeHtml(scenarioId)}</div>`;
-    if (disabledTypes.length) {
-      html += `<div class="ag-policy-note">${t('客户策略放行：', 'Customer policy allows: ')}<b>${disabledTypes.map(x => riskTypeName(x)).join('、')}</b><br>${t('对应规则仍保留（用于通用判定/审计），但本场景最终判定为 Allow。', 'Matching rules remain for generic/audit use, but the final decision in this scenario is Allow.')}</div>`;
-    }
     const ordered = [
       ...Object.keys(AGENT_CATEGORY_NAMES).filter(k => k in cats).map(k => [k, cats[k]]),
       ...Object.entries(cats).filter(([k]) => !(k in AGENT_CATEGORY_NAMES)),
@@ -1508,11 +1506,16 @@ function render_scenarios() {
       const catEnabled = catData.category_enabled !== false;
       const expanded = expandedCats.has(`scenarios-${scenarioId}-${catName}`);
       const enCount = catEnabled ? rules.filter(r => r.enabled).length : 0;
+      const policyRules = rules.filter(r => disabledTypes.includes(r.risk_type));
+      const policyTypes = [...new Set(policyRules.map(r => r.risk_type))];
       html += `<div class="ag-cat-header" onclick="toggleExpand('scenarios-${scenarioId}-${catName}')">
-        <div class="ag-cat-name">${escapeHtml(AGENT_CATEGORY_NAMES[catName] || catName)} <span class="ag-cat-count">${enCount}/${rules.length} ${t('启用', 'enabled')}</span></div>
+        <div class="ag-cat-name">${escapeHtml(AGENT_CATEGORY_NAMES[catName] || catName)} <span class="ag-cat-count">${enCount}/${rules.length} ${t('启用', 'enabled')}</span>${policyRules.length ? `<span class="ag-badge ag-badge-policy" style="margin-left:6px">${t('客户策略放行', 'Policy allows')} ${policyRules.length}</span>` : ''}</div>
         <div class="ag-cat-controls"><div onclick="event.stopPropagation();toggleScenarioCategory('${scenarioId}','${catName}')">${toggle(catEnabled, false, '')}</div><span class="ag-expand-icon ${expanded ? 'open' : ''}">▼</span></div>
       </div>
       <div class="ag-rule-list" id="list-scenarios-${scenarioId}-${catName}" style="display:${expanded ? '' : 'none'}">`;
+      if (policyTypes.length) {
+        html += `<div class="ag-policy-note ag-policy-note-inline">${t('本类命中 ', 'In this category, rules matching ')}<b>${policyTypes.map(x => riskTypeName(x)).join('、')}</b>${t(' 的规则最终判定为 Allow；其余规则不受影响。', ' are finally allowed; other rules are unaffected.')}</div>`;
+      }
       if (!rules.length) {
         html += `<div class="ag-empty">${t('无规则', 'No rules')}</div>`;
       } else {
