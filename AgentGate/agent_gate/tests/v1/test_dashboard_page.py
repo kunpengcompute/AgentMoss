@@ -130,6 +130,9 @@ def test_detail_modal_is_wired_up():
     assert "function openDetailModal(" in DASHBOARD_HTML
     assert "function buildDetailPayload(" in DASHBOARD_HTML
     assert "data-detail=" in DASHBOARD_HTML
+    assert "ag-detail-link" in DASHBOARD_HTML
+    header = DASHBOARD_HTML.split('<table id="recent-calls">', 1)[1].split("</thead>", 1)[0]
+    assert 'data-i18n="detail">Detail</th>' in header
     for field in (
         "action_detail", "risk_type", "violated_layers", "l3_outcome",
         "degraded", "ask_recommended", "ask_reason", "source", "moss_response",
