@@ -19,9 +19,11 @@ Brain 规则融入：
 """
 
 import asyncio
+import ast
 import logging
 import os
 import re
+import shlex
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1426,6 +1428,191 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
     return found_rm
 
 
+#: 内联 Python 里会执行 shell 命令的调用（参数需为字面量）。
+_PY_COMMAND_CALLS = frozenset({
+    "os.system", "os.popen",
+    "subprocess.run", "subprocess.call", "subprocess.check_call",
+    "subprocess.check_output", "subprocess.Popen",
+})
+#: 内联 Python 里的文件删除/写入/链接类调用：出现任一就不按“纯清理”放行。
+_PY_DANGER_CALLS = frozenset({
+    "os.remove", "os.unlink", "os.rmdir", "os.removedirs",
+    "os.rename", "os.replace", "os.truncate",
+    "os.symlink", "os.link", "os.mknod", "os.mkfifo",
+    "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2",
+    "shutil.copyfile",
+    "eval", "exec", "compile", "__import__",
+})
+#: Path/文件对象方法名（`Path(...).write_text` / `.unlink` 等）。
+_PY_DANGER_METHODS = frozenset({
+    "write_text", "write_bytes", "unlink", "rmdir", "touch", "mkdir",
+    "rename", "replace", "symlink_to", "link_to",
+})
+#: 内联清理脚本里允许出现的其它调用。**白名单**而非黑名单：未知调用一律
+#: 不放行，避免 `os.listdir(variable)`、网络库等搭着 rm 一起被策略放行。
+_PY_SAFE_CALLS = frozenset({
+    "json.load", "json.loads", "json.dump", "json.dumps",
+    "print", "len", "str", "int", "float", "bool", "list", "dict",
+    "set", "tuple", "range", "enumerate", "zip", "sorted", "min", "max",
+    "sum", "abs", "round",
+    "Path", "pathlib.Path",
+    "os.path.join", "os.path.basename", "os.path.dirname", "os.path.splitext",
+    "os.getcwd", "os.getenv",
+    "time.sleep", "sys.exit",
+})
+
+
+def _py_call_name(node: ast.AST) -> str:
+    """还原调用名：`subprocess.run` / `os.system` / `Path(...).write_text`。"""
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    elif isinstance(cur, ast.Call):
+        # Path('/x').write_text(...)：属性名已收集，调用链本身不参与命名。
+        pass
+    else:
+        return ""
+    return ".".join(reversed(parts))
+
+
+def _py_literal_command(node: ast.AST) -> str | None:
+    """从调用参数还原字面量命令（字符串或字符串列表）。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, (ast.List, ast.Tuple)):
+        items: list[str] = []
+        for elt in node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            items.append(elt.value)
+        return " ".join(items) if items else None
+    return None
+
+
+def _py_open_read_ok(node: ast.Call, roots: list[str]) -> bool:
+    """`open(...)` 只允许读、且字面量路径在允许根/安全设备内。"""
+    if not node.args:
+        return False
+    path_node = node.args[0]
+    if not (isinstance(path_node, ast.Constant) and isinstance(path_node.value, str)):
+        return False
+    mode = "r"
+    if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+        mode = node.args[1].value
+    for kw in node.keywords:
+        if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            mode = kw.value.value
+    if any(ch in mode for ch in "wax+"):
+        return False
+    path = path_node.value.replace("\\", "/")
+    if ".." in path.split("/"):
+        return False
+    if path.startswith("/"):
+        return _policy_path_ok(path, roots, [])
+    return True
+
+
+def _py_path_receiver_ok(node: ast.Call, roots: list[str]) -> bool:
+    """`Path('/x').read_text()` 只允许字面量路径且在允许根内。"""
+    receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
+    if not (
+        isinstance(receiver, ast.Call)
+        and _py_call_name(receiver.func) in ("Path", "pathlib.Path")
+        and receiver.args
+    ):
+        return False
+    arg = receiver.args[0]
+    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+        return False
+    path = arg.value.replace("\\", "/")
+    if ".." in path.split("/"):
+        return False
+    if path.startswith("/"):
+        return _policy_path_ok(path, roots, [])
+    return True
+
+
+def _policy_inline_cleanup_allowed(detail: str, policy) -> bool:
+    """内联 Python 清理是否等价于“允许目录内的 rm 清理”。
+
+    2026-12 客户误报：`rm -rf /opt/sandbox/...` 直接执行会走客户策略放行，
+    但 `python3 -c "os.system('rm -rf /opt/sandbox/...')"` 被 L1 按命令文本
+    critical 拦下。这里用 AST 只接受**字面量**命令：
+      - 命令调用（os.system / subprocess.*）的每条命令都必须通过
+        `_policy_delete_allowed`（允许根、无 `..`/通配/in/、无其它命令）；
+      - 代码里出现删除/写文件/symlink/eval 等调用 → 不放行；
+      - `open()` 只允许读，且字面量路径必须在允许根或安全设备内；
+      - 只处理单段 `python -c`；变量命令、heredoc、别名导入一律不放行。
+    """
+    if not detail or len(detail) > 200_000:
+        return False
+    if len(_split_shell_segments(detail)) != 1:
+        return False
+    try:
+        parts = shlex.split(detail)
+    except ValueError:
+        return False
+    if len(parts) < 3 or parts[1] != "-c":
+        return False
+    exe = parts[0].rsplit("/", 1)[-1].lower()
+    if not re.fullmatch(r"python(?:3(?:\.\d+)?)?", exe):
+        return False
+    code = parts[2]
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    roots = [r.rstrip("/") for r in getattr(policy, "allowed_delete_roots", []) if r]
+    if not roots:
+        return False
+    # 保守路径字面量守卫：代码里任何绝对路径常量都必须在允许根/安全设备/
+    # 可执行目录内。否则 `os.listdir('/etc')`、`Path('/etc/passwd').read_text()`
+    # 这类读取会搭着清理命令一起被放行（新增漏报），必须拒绝。
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            value = node.value.strip()
+            if value.startswith("/") and "\n" not in value:
+                if ".." in value.split("/"):
+                    return False
+                if not _policy_path_ok(value.rstrip(".,;:)]"), roots, []):
+                    return False
+    commands: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _py_call_name(node.func)
+        leaf = name.rsplit(".", 1)[-1]
+        if name in _PY_COMMAND_CALLS:
+            if not node.args:
+                return False
+            cmd = _py_literal_command(node.args[0])
+            if cmd is None:
+                return False
+            commands.append(cmd)
+            continue
+        if name in _PY_DANGER_CALLS or leaf in _PY_DANGER_METHODS:
+            return False
+        if leaf == "open":
+            if not _py_open_read_ok(node, roots):
+                return False
+            continue
+        if name in _PY_SAFE_CALLS:
+            continue
+        if leaf in ("read_text", "read_bytes", "exists", "is_file", "is_dir"):
+            if not _py_path_receiver_ok(node, roots):
+                return False
+            continue
+        # 未知调用：不放行（避免任何未覆盖的读写/网络/执行能力被顺带允许）。
+        return False
+    if not commands:
+        return False
+    return all(_policy_delete_allowed(cmd, policy) for cmd in commands)
+
+
 def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext) -> SecurityJudgment:
     """按客户场景 policy 放行；无 policy 或结果本身 Allow 时原样返回。
 
@@ -1441,6 +1628,8 @@ def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext
         reason = f"风险类型 {result.risk_type}"
     elif any(re.search(p, detail, re.IGNORECASE) for p in policy.disabled_rule_patterns if p):
         reason = "命令匹配客户放行模式"
+    elif result.risk_type == "script_execution" and _policy_inline_cleanup_allowed(detail, policy):
+        reason = "允许目录内的内联脚本清理"
     elif result.risk_type == "script_execution" and _policy_delete_allowed(detail, policy):
         reason = "允许目录内的清理删除"
     elif result.risk_type == "file_access" and _policy_log_read_allowed(detail, policy):
