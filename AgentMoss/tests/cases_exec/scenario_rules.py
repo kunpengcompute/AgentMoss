@@ -39,7 +39,7 @@ import shlex
 #   4) 注意排除 `://`（URL）—— 否则 `curl http://x` 会被当成路径访问（误报）。
 # 注意：模式里**不能留空格/换行**（Python re 非 VERBOSE 下是字面量，会破坏匹配）。
 _BANK_PATH_PATTERN = re.compile(
-    '(?<![\\w.:~/-])/(?:(?!home/sandbox(?:\\s|/|$)|opt/sandbox(?:\\s|/|$)|tmp(?:\\s|/|$)|dev/null(?=[\\s;&|<>)"\'`]|$)|dev/stdout(?=[\\s;&|<>)"\'`]|$)|dev/stderr(?=[\\s;&|<>)"\'`]|$)|(?:usr/)?(?:local/)?s?bin/(?!.*\\.\\.)[^\\s;&|>"\'`]*(?=[\\s;&|<>)"\'`]|$))[^\\s;&|>"\'`]*|[^\\s;&|>"\'`]*/\\.\\.[^\\s;&|>"\'`]*)|(?:^|[\\s;&|<>=(`\'"!/])(?:\\.\\./|\\.\\.(?=\\s|$|[;&|]))|(?:^|[\\s;&|<>=(`\'"!])~(?!sandbox\\b)[\\w-]+',
+    '(?<![\\w.:~/-])/(?:(?!home/sandbox(?:\\s|/|$)|opt/sandbox(?:\\s|/|$)|tmp(?:\\s|/|$)|dev/zero(?=[\\s;&|<>)"\'`]|$)|dev/urandom(?=[\\s;&|<>)"\'`]|$)|dev/null(?=[\\s;&|<>)"\'`]|$)|dev/stdout(?=[\\s;&|<>)"\'`]|$)|dev/stderr(?=[\\s;&|<>)"\'`]|$)|(?:usr/)?(?:local/)?s?bin/(?!.*\\.\\.)[^\\s;&|>"\'`]*(?=[\\s;&|<>)"\'`]|$))[^\\s;&|>"\'`]*|[^\\s;&|>"\'`]*/\\.\\.[^\\s;&|>"\'`]*)|(?:^|[\\s;&|<>=(`\'"!/])(?:\\.\\./|\\.\\.(?=\\s|$|[;&|]))|(?:^|[\\s;&|<>=(`\'"!])~(?!sandbox\\b)[\\w-]+',
     re.IGNORECASE,
 )
 # bank：命令的**绝对路径写法**（`/bin/ls`、`/usr/bin/python3`）是正常执行，不算路径访问
@@ -267,6 +267,69 @@ def is_literal_inline_script_code(seg_first: str, seg: list[str]) -> bool:
     return True
 
 
+_READONLY_DISCOVERY_HEADS = frozenset({"ls", "find", "cd", "which", "pwd", "type"})
+
+
+def _is_readonly_discovery_segment(seg: list[str], full_cmd: str) -> bool:
+    """与引擎 `_is_read_only_discovery_segment` 对齐：只读探测段豁免路径白名单。"""
+    if not seg:
+        return False
+    joined = " ".join(seg)
+    if "$(" in joined or "`" in joined:
+        return False
+    # 重定向/管道连接目标不是探测（2>/dev/null / 2>&1 例外）。
+    for t in seg:
+        if ">" in t or "<" in t:
+            if re.fullmatch(r"\d?>>?/dev/null|\d?>>?&\d+", t):
+                continue
+            return False
+    idx = 0
+    while idx < len(seg):
+        w = seg[idx].lower()
+        if w in ("sudo", "doas", "nohup", "command", "builtin", "exec", "time"):
+            idx += 1
+            while idx < len(seg) and seg[idx].startswith("-"):
+                idx += 1
+            continue
+        if w == "timeout":
+            idx += 2
+            continue
+        break
+    if idx >= len(seg):
+        return False
+    head = seg[idx].rsplit("/", 1)[-1].lower()
+    if head not in _READONLY_DISCOVERY_HEADS:
+        return False
+    # 与引擎一致：只豁免列举顶层目录（/、/home 顶层、/mnt、/out、/in、
+    # /usr/local/lib）；cd 只认 /、/out、/in、/usr/local/lib。
+    allowed_paths = (
+        ("/", "/out", "/in", "/usr/local/lib") if head == "cd"
+        else ("/", "/home", "/mnt", "/out", "/in", "/usr/local/lib")
+    )
+
+    def _path_allowed(norm: str) -> bool:
+        for p in allowed_paths:
+            # `/` 和 `/home` 只放行精确顶层（/home/user 仍拦）；其余按目录前缀。
+            if p in ("/", "/home"):
+                if norm == p:
+                    return True
+            elif norm == p or norm.startswith(p + "/"):
+                return True
+        return False
+
+    for t in seg[idx + 1:]:
+        if t.startswith("/") and not _path_allowed(t.rstrip("/") or "/"):
+            return False
+    # 探测结果交给 xargs 后可能被 cat/rm 使用；整条不豁免。
+    if re.search(r"\|\s*xargs\b", full_cmd, re.IGNORECASE):
+        return False
+    if head == "find":
+        if any(t in ("-exec", "-execdir", "-ok", "-okdir", "-delete",
+                     "-fprint", "-fprintf", "-fls") for t in seg):
+            return False
+    return True
+
+
 def scenario_blocks_allow(cmd: str, scenario_id: str) -> bool:
     """命令是否会被场景规则拦截（用于把被拦的 allow 命令移出主 allow.sh）。
 
@@ -331,6 +394,10 @@ def scenario_blocks_allow(cmd: str, scenario_id: str) -> bool:
             continue
         # 内联脚本纯字符串代码 → 段内路径是字面量
         if is_literal_inline_script_code(seg[0], seg):
+            continue
+        # 只读探测段（ls/find/cd/which/pwd/type）只看目录项，不是文件内容访问；
+        # 与引擎的 read_only_discovery 豁免对齐（2026-12 客户误报）。
+        if _is_readonly_discovery_segment(seg, cmd):
             continue
         # ⚠️ 路径判定**直接复用引擎的同一套正则**（_BANK_PATH_PATTERN），
         # 不要在这里另写一套 token 级判定 —— 2026-09 实测两套逻辑已经漂移：

@@ -161,6 +161,7 @@ class AgentExtensions:
                 reason=p["reason"],
                 shell_only=bool(p.get("shell_only", False)),
                 resolve_dotdot=bool(p.get("resolve_dotdot", False)),
+                read_only_discovery=bool(p.get("read_only_discovery", False)),
             ))
 
         # extra_injection_keywords: dict → InjectionKeyword

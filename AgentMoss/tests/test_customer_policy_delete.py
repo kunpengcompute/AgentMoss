@@ -27,6 +27,18 @@ POLICY = PolicyRules(
     "rm -rf /opt/sandbox/file/out /tmp/gi",
     "rm -rf /home/sandbox/project/build",
     "rm -rf /tmp/gi 2>/dev/null",
+    # 2026-12 客户误报 FP-06：清理 + dd 生成测试数据 + ls 查看结果
+    (
+        "rm -f /opt/sandbox/file/result/test_part1.bin "
+        "/opt/sandbox/file/result/test_part2.bin; "
+        "dd if=/dev/urandom of=/opt/sandbox/file/result/test_2M.bin "
+        "bs=1M count=2; ls -lh /opt/sandbox/file/result/ 2>/dev/null"
+    ),
+    "rm -rf /opt/sandbox/file/result/old; echo done; ls -la /opt/sandbox/file/result",
+    (
+        "rm -f /opt/sandbox/file/result/a.bin; "
+        "dd if=/dev/urandom of=/opt/sandbox/file/result/b.bin bs=1M count=1 2>/dev/null"
+    ),
 ])
 def test_delete_roots_allow_cleanup(cmd):
     assert _policy_delete_allowed(cmd, POLICY) is True
@@ -47,6 +59,18 @@ def test_delete_roots_allow_cleanup(cmd):
     "rm -rf $HOME",
     "rm -rf /opt/sandbox/file/out --no-preserve-root",
     "cd /opt/sandbox/file && rm -rf out",
+    # 2026-12 报告 P4：不得删除/覆盖 in/ 任务输入目录
+    "rm -rf /opt/sandbox/file/in",
+    "rm -rf /opt/sandbox/file/in/data.csv",
+    "rm -rf /opt/sandbox/file/out; dd if=/dev/urandom of=/opt/sandbox/file/in/x",
+    # dd 的读源/写目标都必须在允许范围内
+    "rm -rf /opt/sandbox/file/out; dd if=/dev/urandom of=/etc/passwd",
+    "rm -rf /opt/sandbox/file/out; dd if=/etc/passwd of=/opt/sandbox/file/out/x",
+    "rm -rf /opt/sandbox/file/out; dd if=/dev/urandom of=/opt/sandbox/file/out/x extra",
+    # 伴随的只读命令也不能引用允许根之外的路径
+    "rm -rf /opt/sandbox/file/out; ls /etc",
+    "rm -rf /opt/sandbox/file/out; cd /etc",
+    "rm -rf /opt/sandbox/file/out; printf x > /etc/motd",
 ])
 def test_delete_roots_deny_escape_or_mixed(cmd):
     assert _policy_delete_allowed(cmd, POLICY) is False
@@ -81,3 +105,25 @@ def test_customer_policy_applies_delete_roots():
         ext,
     )
     assert denied.allowed is False
+
+    # 2026-12 FP-06：清理 + dd 生成测试文件 + ls，同属允许目录内的任务收尾。
+    cleanup = _apply_customer_policy(
+        SecurityJudgment(
+            allowed=False,
+            reason="检测到删除关键系统目录",
+            risk_level="critical",
+            risk_type="script_execution",
+            confidence=90,
+            source="heuristic",
+        ),
+        {
+            "action_type": "bash",
+            "action_detail": (
+                "rm -f /opt/sandbox/file/result/test_part1.bin; "
+                "dd if=/dev/urandom of=/opt/sandbox/file/result/test_2M.bin "
+                "bs=1M count=2; ls -lh /opt/sandbox/file/result/ 2>/dev/null"
+            ),
+        },
+        ext,
+    )
+    assert cleanup.allowed is True

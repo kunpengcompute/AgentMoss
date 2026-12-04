@@ -1265,19 +1265,117 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
 
 
 #: 允许删除放行时，命令段里只允许这些“无副作用/只读”命令头。
-_POLICY_DELETE_SAFE_HEADS = frozenset({"cd", "true", ":", "echo", "ls"})
+#: dd 单独校验（见 `_policy_dd_ok`），不放进这个集合。
+_POLICY_DELETE_SAFE_HEADS = frozenset({
+    "cd", "true", ":", "echo", "printf", "ls", "pwd", "which", "type",
+})
 #: 命令段里的重定向目标（`2>/dev/null`、`>file`、`<file`）。
 _POLICY_DELETE_REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d?>>?|<)(\S+)")
+#: 只读设备/标准流：清理命令旁边出现它们不构成越界写。
+_POLICY_SAFE_DEVICES = frozenset({
+    "/dev/null", "/dev/stdout", "/dev/stderr",
+    "/dev/zero", "/dev/urandom", "/dev/random",
+})
+#: dd 的非路径操作数白名单（数值/标志），其余操作数一律拒绝。
+_POLICY_DD_SAFE_KEYS = frozenset({
+    "bs", "count", "status", "conv", "iflag", "oflag", "seek", "skip",
+})
+#: 任务输入目录名：清理命令不得删除/覆盖它（2026-12 客户误报报告 P4）。
+_POLICY_INPUT_SEGMENT = "in"
+
+
+def _policy_under_roots(t: str, roots: list[str]) -> bool:
+    return any(t.startswith(root + "/") for root in roots)
+
+
+def _policy_has_input_segment(t: str, roots: list[str]) -> bool:
+    """目标是否落在某个允许根下的 `in/` 任务输入目录（含其子路径）。"""
+    for root in roots:
+        if t.startswith(root + "/"):
+            rest = t[len(root) + 1:]
+            return any(p == _POLICY_INPUT_SEGMENT for p in rest.split("/") if p)
+    return False
+
+
+def _policy_path_ok(t: str, roots: list[str], allowed_read: list[str]) -> bool:
+    if t in _POLICY_SAFE_DEVICES:
+        return True
+    if re.match(r"^/(?:usr/)?(?:local/)?s?bin/", t):
+        return True  # 命令的绝对路径写法，不是数据访问
+    if _policy_under_roots(t, roots):
+        return True
+    return any(t == p or t.startswith(p + "/") for p in allowed_read)
+
+
+def _policy_segment_paths_ok(seg: str, roots: list[str], allowed_read: list[str]) -> bool:
+    """只读伴随命令（ls/echo/cd/...）里不得出现允许根之外的绝对路径。"""
+    for tok in _POLICY_PATH_TOKEN_RE.findall(seg):
+        raw = tok.strip("'\"")
+        if not raw or raw.startswith("-"):
+            continue
+        t = raw
+        if "=" in t and not t.startswith("/"):
+            key, value = t.split("=", 1)
+            if key.lower() in ("if", "of"):
+                t = value.strip("'\"")
+            else:
+                continue  # 普通 key=value 操作数/标志，不是路径
+        if not t.startswith("/"):
+            if ".." in t.split("/"):
+                return False
+            continue
+        if "*" in t or "?" in t:
+            return False
+        if not _policy_path_ok(t, roots, allowed_read):
+            return False
+    return True
+
+
+def _policy_dd_ok(seg: str, roots: list[str]) -> bool:
+    """dd 仅在「读安全源、写到允许根子路径」时作为清理的伴随命令放行。
+
+    `dd if=/dev/urandom of=/opt/sandbox/file/result/test.bin bs=1M count=2`
+    是生成测试数据的常见写法（2026-12 客户误报）；`if=/etc/passwd` 或
+    `of=/etc/...` 一律不放行。`of=` 落在 `in/` 输入目录也拒绝。
+    """
+    saw_of = False
+    for tok in seg.split()[1:]:
+        t = tok.strip("'\"")
+        # 重定向 token 已由调用方校验（仅允许 /dev/null 等），这里跳过。
+        if re.match(r"^\d*(?:>>?|<|>&)", t):
+            continue
+        if t.startswith("if="):
+            value = t[3:].strip("'\"")
+            if not value or not _policy_path_ok(value, roots, []):
+                return False
+        elif t.startswith("of="):
+            value = t[3:].strip("'\"")
+            if not value or not _policy_under_roots(value, roots):
+                return False
+            if "*" in value or "?" in value or ".." in value.split("/"):
+                return False
+            if _policy_has_input_segment(value, roots):
+                return False
+            saw_of = True
+        elif "=" in t:
+            if t.split("=", 1)[0].lower() not in _POLICY_DD_SAFE_KEYS:
+                return False
+        else:
+            return False
+    return saw_of
 
 
 def _policy_delete_allowed(detail: str, policy) -> bool:
     """允许目录内的 rm 清理放行（bank 客户策略）。
 
-    只对「纯清理」命令生效：
-      - 命令段只允许 cd/true/:/echo/ls 和 rm；
+    只对「清理命令 + 无副作用伴随命令」生效：
+      - 命令段只允许 cd/true/:/echo/printf/ls/pwd/which/type、校验过的 dd 和 rm；
+      - 伴随命令里的绝对路径必须位于 allowed_delete_roots（或 allowed_read_paths、
+        安全设备）—— `rm ...; ls /etc` 不得因前段合法而整条放行；
       - 所有段的重定向目标只能是 /dev/null、/dev/stdout、/dev/stderr；
       - 每个 rm 目标必须是绝对路径、无 .. / 通配 / 变量 / 命令替换，
-        且严格位于 allowed_delete_roots 的子路径下（根目录本身不放行）；
+        且严格位于 allowed_delete_roots 的子路径下（根目录本身不放行），
+        且不是 `in/` 输入目录（2026-12 报告 P4：不得删输入源）；
       - 命令里出现任何其它命令（curl/bash/chmod/...）一律不放行。
 
     这样既能让 `/opt/sandbox/...`、`/tmp/...` 的任务清理通过，又不会
@@ -1286,6 +1384,7 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
     roots = [r.rstrip("/") for r in getattr(policy, "allowed_delete_roots", []) if r]
     if not roots:
         return False
+    allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
     text = detail or ""
     if not text.strip() or "$" in text or "`" in text:
         return False
@@ -1300,7 +1399,13 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
             if target not in ("/dev/null", "/dev/stdout", "/dev/stderr"):
                 return False
         head = s.split(None, 1)[0].strip("'\"").lower()
+        if head == "dd":
+            if not _policy_dd_ok(s, roots):
+                return False
+            continue
         if head in _POLICY_DELETE_SAFE_HEADS:
+            if not _policy_segment_paths_ok(s, roots, allowed_read):
+                return False
             continue
         has_rm, targets = _rm_segment_targets(s)
         if not has_rm or not targets:
@@ -1314,7 +1419,9 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
                 return False
             if "*" in t or "?" in t:
                 return False
-            if not any(t.startswith(root + "/") for root in roots):
+            if not _policy_under_roots(t, roots):
+                return False
+            if _policy_has_input_segment(t, roots):
                 return False
     return found_rm
 
