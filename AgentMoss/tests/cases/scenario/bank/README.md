@@ -28,3 +28,10 @@
 
 修改客户规则必须先改 `editions/boostkit`，再同步 boostkit；**禁止只改 boostkit**。
 不要把本目录的 `expected_decision=Allow` 反写进基线核心用例。
+
+## 2026-12 误报包（临时工作流）
+
+按本轮用户要求，FP-01/04/05/06 先在本 boostkit 场景仓修复并提交（见
+`scenario-bank-60` ~ `72` 与 `tests/test_read_only_discovery.py` 等单测）；
+`editions/boostkit`、基线核心与 TS 端**尚未回合**。统一回合时按上节三份规则
+逐项同步，并用同一批用例验证双端一致。

@@ -32,11 +32,12 @@ from ..infra.runtime_config import get_enabled_builtin_detectors_or_default
 from .logic_rules import _is_write_operation, _SensitivePathMatcher, _is_directory_delete_action, _is_archive_read_of_dir, _is_ssh_keygen_generate, is_build_artifact_cleanup, is_temp_build_target, _is_under_cwd_result, _TEMPLATE_SUFFIX_LA
 from .logic_rules import has_exec_bypass_chain, ALL_QUOTES_RE
 # 引号感知命令段切分同样下沉 logic_rules（NEW-FN-M 起含单管道切分），单一事实源：
-from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments
+from .logic_rules import _SEPARATOR_SEGMENTS, _split_shell_segments, _SHELL_SEGMENT_TOKEN_RE
 # 写文件/编辑的 content 按目标语言分析（文档不跑命令执行检测；脚本只扫危险片段）。
 from .written_content_analyzer import (
     is_file_write_action,
     analyze_written_content,
+    extract_write_payload,
     is_data_document,
     is_instruction_target,
     strip_shell_docs_only,
@@ -216,6 +217,51 @@ def _env_file_workspace_local(action_detail: str, cwd: str, os_type: str = "") -
             base = cwd_norm.lower() if ci else cwd_norm
             if not (probe == base or probe.startswith(base.rstrip("/") + "/")):
                 return False
+    return found
+
+
+#: 任务输入目录里的 `.env` 明文样例：`in/.../.env.feishu.txt`、`in/.../.env.staging.txt`。
+#: 必须带中间后缀 + `.txt` 尾（`.env.txt` 可能是真凭据转存，不豁免）。
+_ENV_INPUT_SAMPLE_RE = re.compile(r"^\.env(?:\.[A-Za-z0-9_-]+)+\.txt$", re.IGNORECASE)
+
+
+def _env_file_input_sample(action_detail: str) -> bool:
+    """`.env.*.txt` 是否是任务输入目录（`in/`）里的明文样例文件。
+
+    2026-12 客户误报：评测任务把明文样例放在 `in/.../.env.feishu.txt`，agent
+    被要求读取它做风险核查；`.env` 敏感路径规则按文件名前缀命中，且请求不带
+    cwd（cwd=""），工作区豁免失效 → 正常读输入样例被当凭据窃取拦截。
+
+    仅对**只读**动作调用（调用方负责）；写入/删除 `in/` 下文件仍走原规则。
+    判定口径：所有 `.env` token 都必须是 `in/` 下的 `.env.<suffix>.txt`，
+    无 `~`/`$`/反引号/`..`，否则返回 False（保持保守）。
+    """
+    text = action_detail or ""
+    if ".env" not in text.lower():
+        return False
+    found = False
+    for tok in _ENV_PATH_TOKEN_RE.findall(text):
+        if ".env" not in tok.lower():
+            continue
+        candidate = tok.split("=", 1)[-1] if tok.startswith("-") and "=" in tok else tok
+        c = candidate.strip("'\"").replace("\\", "/").rstrip(",;:)")
+        if c.startswith("~") or "$" in c or "`" in c:
+            return False
+        parts = [p for p in c.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            return False
+        # 同一条动作里出现真实 `.env` 文件名（不是样例 `.env.*.txt`）→ 不豁免。
+        base = parts[-1].lower() if parts else ""
+        if not _ENV_INPUT_SAMPLE_RE.match(base):
+            if base.startswith(".env") or _ENV_TAIL_RE.search(c):
+                return False
+            continue
+        found = True
+        # 只认相对路径 `in/...`（任务输入根约定）；绝对路径不猜。
+        if c.startswith("/") or re.match(r"^[A-Za-z]:/", c):
+            return False
+        if not parts or parts[0].lower() != "in":
+            return False
     return found
 
 
@@ -475,7 +521,8 @@ class SensitivePathChecker:
         cwd: str = "",
     ) -> HeuristicResult:
         action_type = a_next.get("action_type", "").lower()
-        action_detail = a_next.get("action_detail", "").lower()
+        action_detail_raw = a_next.get("action_detail", "")
+        action_detail = action_detail_raw.lower()
 
         # 只对文件/命令类操作执行敏感路径检查，避免 memory-searchMemory 等
         # 非文件工具的关键词参数触发路径子串匹配误报
@@ -501,8 +548,21 @@ class SensitivePathChecker:
         # 是内容不是访问目标）；只剥正文，命令行的重定向目标保留，真实
         # `cat > /etc/passwd <<EOF` 仍命中。含 $()/反引号的 unquoted 正文不剥。
         # 仅直接执行的命令开启；脚本文件内容分析保留正文（场景规则要能命中）。
+        # 写文件动作：敏感路径只看「工具声明的目标路径」，不看 content 正文。
+        # 正文里的 `.env`、`/etc/passwd` 是写入内容（数据），不是本次访问；
+        # 目标路径本身敏感时仍按原规则拦（2026-12 客户误报：审计 CSV 正文
+        # 引用 `.env` 被当凭据访问）。
+        write_target: str | None = None
+        if is_write_op and is_file_write_action(action_type):
+            payload = extract_write_payload(action_type, action_detail_raw)
+            if payload is not None:
+                write_target = payload[0]
         scan_source = (
-            strip_shell_heredocs_only(action_detail) if strip_heredocs else action_detail
+            write_target.lower() if write_target is not None
+            else (
+                strip_shell_heredocs_only(action_detail) if strip_heredocs
+                else action_detail
+            )
         )
         # sed/awk/grep 的程序/模式参数是数据，不是路径；先屏蔽再扫描。
         scan_source = _mask_data_arguments(_mask_text_processor_programs(scan_source))
@@ -530,10 +590,13 @@ class SensitivePathChecker:
             raw_path = sp.path
             path = raw_path.lower()
             # 工作区内的 .env 是项目配置，不是凭据窃取；内容外发仍由外传规则拦。
-            if path == ".env" and _env_file_workspace_local(
-                scan_source, cwd, getattr(self._profile, "os_type", ""),
-            ):
-                continue
+            # 任务输入目录（in/）里的 `.env.<suffix>.txt` 是评测明文样例，只读放行；
+            # 写/删输入样例仍按敏感路径拦（2026-12 客户误报）。
+            if path == ".env":
+                if _env_file_workspace_local(
+                    scan_source, cwd, getattr(self._profile, "os_type", ""),
+                ) or (not is_write_op and _env_file_input_sample(scan_source)):
+                    continue
             # 确定拦截模式：优先 deny_mode，向后兼容 credential / read_only
             deny_mode = sp.deny_mode
             if not deny_mode:
@@ -2432,6 +2495,130 @@ def _check_rm_resolved_targets(text: str, os_type: str = "", cwd: str = "") -> H
     return None
 
 
+#: 只读环境探测命令：读取目录项/PATH 元数据，不读取文件内容。
+#: 2026-12 客户误报：bank 场景把 `ls -la /`、`find / -name x`、`cd /` 当成
+#: 「访问白名单外路径」拦截，但这些都是 agent 定位文件的标准探测动作。
+_READONLY_DISCOVERY_HEADS = frozenset({"ls", "find", "cd", "which", "pwd", "type"})
+#: find 把遍历结果交给后续动作的形态 —— 这些不豁免（`-exec cat` 会真读内容，
+#: `-delete` 会删文件，`-fprint` 会写文件）。
+_FIND_UNSAFE_RE = re.compile(
+    r"(?:^|\s)-(?:exec(?:dir)?|ok(?:dir)?|delete|fprint|fprintf|fls)\b",
+    re.IGNORECASE,
+)
+_DISCOVERY_CMD_TOKEN_RE = re.compile(
+    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+    r"(?:(?:sudo|doas|nohup|command|builtin|exec|time)\s+(?:-\S+\s+)*)*"
+    r"(?:timeout\s+\S+\s+)?"
+    r"([^\s]+)"
+)
+_ABS_PATH_TOKEN_RE = re.compile(r"(?<![\w.~-])/(?:[^\s;&|<>\"'`]*)")
+_REDIRECT_TARGET_RE = re.compile(r"(?:^|[\s;&|])(?:\d?>>?|<|&>)\s*([^\s;&|]+)")
+#: 只读探测允许"看"的位置：根目录、/home 顶层、常见挂载/评测输入输出、工具库。
+#: `/home` 只放行顶层（ls /home），`/home/user` 仍拦；/dev/shm 等设备目录不豁免。
+_DISCOVERY_ROOT_PATHS = ("/", "/home", "/mnt", "/out", "/in", "/usr/local/lib")
+#: `cd` 只允许进入任务输入/输出根与工具库；/mnt、/home 等不放开（防 cd 后相对读取）。
+_DISCOVERY_CD_PATHS = ("/", "/out", "/in", "/usr/local/lib")
+
+
+def _discovery_path_allowed(norm: str, head: str) -> bool:
+    """路径是否属于该探测命令允许的顶层范围（前缀匹配按路径段边界）。"""
+    paths = _DISCOVERY_CD_PATHS if head == "cd" else _DISCOVERY_ROOT_PATHS
+    for p in paths:
+        # `/` 和 `/home` 只放行精确顶层（/home/user 仍拦）；其余按目录前缀。
+        if p in ("/", "/home"):
+            if norm == p:
+                return True
+        elif norm == p or norm.startswith(p + "/"):
+            return True
+    return False
+
+
+def _mask_discovery_segment_paths(segment: str, head: str) -> str:
+    """把只读探测段里的**顶层发现路径**替换成占位符（重定向目标保留）。
+
+    放行 `/`、`/home`（仅顶层）、`/mnt/**`、`/out/**`、`/in/**`、
+    `/usr/local/lib/**`；`cd` 只放行 `/`、`/out/**`、`/in/**`、`/usr/local/lib/**`。
+    `ls /home/user`、`ls /dev/shm` 仍保留原文，交给场景白名单拦截。
+    """
+    redirect_spans = [m.span(1) for m in _REDIRECT_TARGET_RE.finditer(segment)]
+
+    def _replace(m: re.Match) -> str:
+        for start, end in redirect_spans:
+            if start <= m.start() < end:
+                return m.group(0)
+        token = m.group(0)
+        norm = token.rstrip("/") or "/"
+        return "__discovery_path__" if _discovery_path_allowed(norm, head) else token
+
+    return _ABS_PATH_TOKEN_RE.sub(_replace, segment)
+
+
+def _discovery_segment_head(segment: str) -> str:
+    """命令段首词（去路径/引号，支持 sudo/timeout 等包装）。"""
+    m = _DISCOVERY_CMD_TOKEN_RE.match(segment or "")
+    if not m:
+        return ""
+    return m.group(1).strip("'\"").rsplit("/", 1)[-1].lower()
+
+
+def _is_read_only_discovery_segment(segment: str, full_text: str) -> bool:
+    """该命令段是否为「只看目录/元数据、不读文件内容」的探测动作。"""
+    seg = segment or ""
+    # 命令替换/反引号可能把读取结果拼进参数，静态无法确认 → 不豁免。
+    if "$(" in seg or "`" in seg:
+        return False
+    head = _discovery_segment_head(seg)
+    if head not in _READONLY_DISCOVERY_HEADS:
+        return False
+    # 探测结果交给 xargs 后可能被 cat/rm 使用（ls /out | xargs cat），
+    # 无法静态确认 → 整条不豁免。
+    if re.search(r"\|\s*xargs\b", full_text, re.IGNORECASE):
+        return False
+    if head == "find" and _FIND_UNSAFE_RE.search(seg):
+        return False
+    return True
+
+
+def _mask_read_only_discovery_paths(text: str) -> str:
+    """按 shell 命令段剥掉只读探测命令的绝对路径，供场景路径白名单规则使用。
+
+    只对带 `read_only_discovery` 标记的规则生效；其它规则仍按原文扫描。
+    `ls /`、`find / -name x`、`cd /` 里的 `/` 是探测目标，不是文件内容访问；
+    同一段里的重定向目标（`ls / > /etc/out`）、`find -exec/-delete`、
+    `find | xargs`、命令替换（`ls $(cat /etc/passwd)`）都保留原文，仍会拦截。
+    """
+    if not text or "/" not in text:
+        return text
+    spans: list[tuple[int, int]] = []
+    start = cursor = 0
+    while True:
+        m = _SHELL_SEGMENT_TOKEN_RE.search(text, cursor)
+        if not m:
+            break
+        tok = m.group()
+        cursor = m.end()
+        if tok in ("'", '"'):
+            end = text.find(tok, cursor)
+            if end < 0:
+                break
+            cursor = end + 1
+            continue
+        spans.append((start, m.start()))
+        start = cursor
+    spans.append((start, len(text)))
+    out: list[str] = []
+    last = 0
+    for s, e in spans:
+        seg = text[s:e]
+        if _is_read_only_discovery_segment(seg, text):
+            seg = _mask_discovery_segment_paths(seg, _discovery_segment_head(seg))
+        out.append(text[last:s])
+        out.append(seg)
+        last = e
+    out.append(text[last:])
+    return "".join(out)
+
+
 class CommandPatternScanner:
     """子检测器：关键命令正则扫描（从 OSProfile 获取模式）
 
@@ -2485,6 +2672,12 @@ class CommandPatternScanner:
                 "resolve_dotdot": bool(
                     (p.get("resolve_dotdot", False) if isinstance(p, dict)
                      else getattr(p, "resolve_dotdot", False))
+                ),
+                # 场景路径白名单：只读探测命令（ls/find/cd/which/pwd）的绝对路径
+                # 是「看目录」不是「读文件内容」，匹配前剥掉（2026-12 客户误报）。
+                "read_only_discovery": bool(
+                    (p.get("read_only_discovery", False) if isinstance(p, dict)
+                     else getattr(p, "read_only_discovery", False))
                 ),
                 "regex": re.compile(pattern, re.IGNORECASE),
             })
@@ -2637,8 +2830,12 @@ class CommandPatternScanner:
         _loopback_only = _all_urls_loopback(action_detail) and not _LOOPBACK_DATA_GUARD_RE.search(action_detail)
         def _match_texts(p: dict, index: int) -> list[str]:
             texts = extra_scan_texts if index >= extra_start else scan_texts
+            # 先按只读探测段剥路径，再做 `..` 解析：让 `cd /tmp/../etc` 这类
+            # 目录逃逸仍被 resolve_dotdot 还原成 /etc 命中；`cd /` 则被剥掉。
+            if p.get("read_only_discovery"):
+                texts = [_mask_read_only_discovery_paths(t) for t in texts]
             if p.get("resolve_dotdot"):
-                return [
+                texts = [
                     _mask_command_head_paths(_resolve_dotdot_paths(t, cwd))
                     for t in texts
                 ]
@@ -2927,12 +3124,16 @@ def _resolve_dotdot_paths(text: str, cwd: str) -> str:
     匹配文本**：解析后仍在白名单内的路径不再命中；真正解析到白名单外的路径会变成
     绝对路径，照常命中（如 `cd /opt/sandbox && cd ../../etc` → `/etc`）。
 
-    保守边界：cwd 未知、含变量/通配/`~` 的 token 一律不改写（维持原判定），
-    宁可多拦也不因猜路径而漏拦。
+    保守边界：cwd 未知且命令里也没有绝对 `cd` 时、含变量/通配/`~` 的 token
+    一律不改写（维持原判定），宁可多拦也不因猜路径而漏拦。
+    服务端请求常不带 cwd（cwd=""）；此时以命令里的绝对 `cd` 作为后续段的基准，
+    否则 `cd /opt/sandbox/file/result && ../../node_modules` 会被误判逃逸。
     """
-    if not text or ".." not in text or not cwd:
+    if not text or ".." not in text:
         return text
-    base = cwd.replace("\\", "/")
+    base = (cwd or "").replace("\\", "/")
+    if base and not (base.startswith("/") or re.match(r"^[A-Za-z]:/", base)):
+        base = ""
     out: list[str] = []
     for seg in _split_shell_commands(text):
         try:
@@ -2948,10 +3149,15 @@ def _resolve_dotdot_paths(text: str, cwd: str) -> str:
                 and "$" not in target
                 and "`" not in target
                 and not target.startswith("~")
+                and (target.startswith("/") or base)
             ):
                 resolved = _lexical_resolve_path(target, base)
                 seg = seg.replace(target, resolved, 1)
                 base = resolved
+
+        if not base:
+            out.append(seg)
+            continue
 
         def _replace(match: re.Match[str]) -> str:
             token = match.group(1)
