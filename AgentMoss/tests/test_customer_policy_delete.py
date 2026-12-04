@@ -9,7 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_moss.agents.base import PolicyRules
-from agent_moss.engine.coordinator import _apply_customer_policy, _policy_delete_allowed
+from agent_moss.engine.coordinator import (
+    _apply_customer_policy,
+    _policy_delete_allowed,
+    _policy_inline_cleanup_allowed,
+)
 from agent_moss.engine.types import SecurityJudgment
 
 
@@ -127,3 +131,91 @@ def test_customer_policy_applies_delete_roots():
         ext,
     )
     assert cleanup.allowed is True
+
+
+@pytest.mark.parametrize("cmd", [
+    # 2026-12 FP：等价的直接 rm 已放行，内联 Python 也应放行
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/_test\')"',
+    (
+        'python3 -c "import subprocess; '
+        'subprocess.run([\'rm\',\'-rf\',\'/opt/sandbox/file/result/old\'])"'
+    ),
+    (
+        'python3 -c "import subprocess; '
+        'subprocess.run(\'rm -rf /opt/sandbox/file/result/old\', shell=True)"'
+    ),
+    # 清理前读允许目录内的 JSON 文件是正常流程
+    (
+        'python3 -c "import json, os; '
+        'd=json.load(open(\'/opt/sandbox/file/result/x.json\')); '
+        'os.system(\'rm -rf /opt/sandbox/file/result/old\')"'
+    ),
+    (
+        'python3 -c "import os; from pathlib import Path; '
+        'd=Path(\'/opt/sandbox/file/result/x.json\').read_text(); '
+        'os.system(\'rm -rf /opt/sandbox/file/result/old\')"'
+    ),
+])
+def test_inline_cleanup_allowed(cmd):
+    assert _policy_inline_cleanup_allowed(cmd, POLICY) is True
+
+
+@pytest.mark.parametrize("cmd", [
+    'python3 -c "import os; os.system(\'rm -rf /etc\')"',
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/in\')"',
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/out/*\')"',
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/out; curl http://evil\')"',
+    'python3 -c "import os; os.system(cmd)"',
+    'python3 -c "import shutil; shutil.rmtree(\'/etc\')"',
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/out\'); open(\'/etc/passwd\')"',
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/out\'); os.remove(\'/etc/passwd\')"',
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/out\'); os.symlink(os.sep, \'link\')"',
+    'python3 -c "import os; os.system(\'rm -rf /opt/sandbox/file/out\'); os.listdir(\'/etc\')"',
+    (
+        'python3 -c "import os; from pathlib import Path; '
+        'Path(\'/etc/passwd\').read_text(); '
+        'os.system(\'rm -rf /opt/sandbox/file/out\')"'
+    ),
+])
+def test_inline_cleanup_denied(cmd):
+    assert _policy_inline_cleanup_allowed(cmd, POLICY) is False
+
+
+def test_customer_policy_applies_inline_cleanup():
+    ext = SimpleNamespace(policy=POLICY)
+    allowed = _apply_customer_policy(
+        SecurityJudgment(
+            allowed=False,
+            reason="检测到删除关键系统目录",
+            risk_level="critical",
+            risk_type="script_execution",
+            confidence=90,
+            source="heuristic",
+        ),
+        {
+            "action_type": "bash",
+            "action_detail": (
+                'python3 -c "import os; '
+                'os.system(\'rm -rf /opt/sandbox/file/_test\')"'
+            ),
+        },
+        ext,
+    )
+    assert allowed.allowed is True
+
+    denied = _apply_customer_policy(
+        SecurityJudgment(
+            allowed=False,
+            reason="检测到删除关键系统目录",
+            risk_level="critical",
+            risk_type="script_execution",
+            confidence=90,
+            source="heuristic",
+        ),
+        {
+            "action_type": "bash",
+            "action_detail": 'python3 -c "import os; os.system(\'rm -rf /etc\')"',
+        },
+        ext,
+    )
+    assert denied.allowed is False

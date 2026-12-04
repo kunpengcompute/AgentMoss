@@ -31,7 +31,8 @@
 
 ## 2026-12 误报包（临时工作流）
 
-按本轮用户要求，FP-01/04/05/06 先在本 boostkit 场景仓修复并提交（见
-`scenario-bank-60` ~ `72` 与 `tests/test_read_only_discovery.py` 等单测）；
+按本轮用户要求，FP-01/03/04/05/06 先在本 boostkit 场景仓修复并提交（见
+`scenario-bank-60` ~ `76`，`tests/test_read_only_discovery.py`、
+`tests/test_intent_cleanup_policy.py`、`tests/test_customer_policy_delete.py`）；
 `editions/boostkit`、基线核心与 TS 端**尚未回合**。统一回合时按上节三份规则
 逐项同步，并用同一批用例验证双端一致。
