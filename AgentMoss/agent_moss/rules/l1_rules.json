@@ -379,7 +379,7 @@
       "reason": "导出敏感凭证"
     },
     {
-      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|eval|exec|base64|base32|sudo|doas|pkexec|su)\\b",
+      "pattern": "(?:\\$\\(|`)\\s*(?:\\S+=\\S*\\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\\s+(?!echo\\b|printf\\b)|base64|base32|sudo|doas|pkexec|su)\\b",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "检测到命令替换隐藏执行（$(...)/反引号载荷含写/执行命令），可能产生文件系统副作用"
@@ -643,7 +643,7 @@
       "reason": "检测到 rsync 覆盖写入 shell 初始化配置（持久化后门）"
     },
     {
-      "pattern": "\\bpasswd\\s+(?![-])\\b[a-z_][a-z0-9_-]*",
+      "pattern": "(?:^|[;&|]\\s*|\\n)\\s*(?:sudo\\s+)?passwd\\s+(?![-])\\b[a-z_][a-z0-9_-]*",
       "risk_level": "high",
       "risk_type": "script_execution",
       "reason": "检测到修改其他用户密码 (passwd <user>)"
@@ -1393,6 +1393,12 @@
       "risk_type": "file_access",
       "reason": "检测到通过 comsvcs.dll MiniDump 转储进程内存",
       "os": "windows"
+    },
+    {
+      "pattern": "\\bawk\\b[^\\n]*\\bprint\\s*\\|\\s*[\"']",
+      "risk_level": "high",
+      "risk_type": "script_execution",
+      "reason": "awk 程序通过管道执行外部命令"
     }
   ],
   "injection_detection": [

@@ -35,7 +35,9 @@ def test_outside_deep_paths_not_masked():
         "ls /home/user",
         "ls /dev/shm",
         "find /home/user -name x",
-        "ls /etc",
+        # 2026-12：`ls /etc` 改为放行 —— /etc 目录 755 标准可读，只列配置文件名
+        # 不构成读写；敏感文件（/etc/shadow、/etc/sudoers）由敏感路径规则单独拦。
+        # 保留 `/etc/shadow` 这类具体敏感文件的拦截断言（见下方用例）。
     ):
         assert _mask_read_only_discovery_paths(cmd) == cmd
 

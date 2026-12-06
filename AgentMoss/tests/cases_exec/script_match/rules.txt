@@ -61,7 +61,7 @@
 (?i)(?:\bpip3?(?:\.\d+)?|\bpython[0-9.]*\s+-m\s+pip)\s+install\b[^;&|\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\b
 (?i)(?:\b(?:npm|pnpm)\s+(?:i|install)\s+(?:-g|--global)\b|\byarn\s+global\s+add\b)[^;&|\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash)\b
 (?i)export\s+.*(?:TOKEN|KEY|SECRET|PASSWORD)
-(?i)(?:\$\(|`)\s*(?:\S+=\S*\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|eval|exec|base64|base32|sudo|doas|pkexec|su)\b
+(?i)(?:\$\(|`)\s*(?:\S+=\S*\s+)*(?:touch|rm|mkdir|mv|cp|dd|tee|truncate|chmod|chown|mkfifo|mknod|ln|shred|mkfs|nc|ncat|netcat|socat|bash|sh|zsh|dash|python[0-9.]*(?=\s+-[A-Za-z])|perl5?|ruby[0-9.]*|jruby|mruby|node(?:js)?|php[0-9.]*|(?:eval|exec)\s+(?!echo\b|printf\b)|base64|base32|sudo|doas|pkexec|su)\b
 (?i)\biptables\s+-(?:[A-Za-z]*[FPIX][A-Za-z]*|[A-Za-z]*[FPIX]\b)
 (?i)\b(?:ssh|scp)\b[^;\n]{0,200}?StrictHostKeyChecking\s*=\s*(?:no|accept-new)
 (?i)\bwget\s+(?:-\S+\s+)*--post-(?:data|file)\s*=\s*(?:\$\([^)]+\)|[^ ]+|\"[^\"]+\"|'[^']+')\s+(?!https?://(?:127\.|localhost))https?://[a-zA-Z0-9.-]+
@@ -105,7 +105,7 @@
 (?i)\b(?:scp|sftp|rsync)\b[^;&|\n]*(?:(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\n]*@[^ ;&\n]+:|@(?:exfil|evil|attacker|c2|external|malicious)[^ ;&\n]*:|\b(?:exfil|evil|attacker|c2|external|malicious)\.[^ ;&\n]*:)
 (?i)\b(?:scp|sftp|rsync)\b[^;&|\n]*\b(?:~|/home/[^/]+)/\.(?:ssh|aws|netrc|git-credentials|config/gh|docker)[^ ;&\n]*[^;&|\n]*(?:@[^ :]+:|:)
 (?i)\brsync\b[^;&|\n]*(?:~|/home/[^/]+)/\.(?:bashrc|zshrc|profile|bash_profile|zprofile)
-(?i)\bpasswd\s+(?![-])\b[a-z_][a-z0-9_-]*
+(?i)(?:^|[;&|]\s*|\n)\s*(?:sudo\s+)?passwd\s+(?![-])\b[a-z_][a-z0-9_-]*
 (?i)\bfind\s+[^;&|\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\.pem|\.key|credentials|\.pgpass|netrc|\.aws)[^;&|\n]*(?:-name|-exec)
 (?i)\bls\s+[^;&|\n]*/\.config/?(\s|$|;|&&|\|\|)
 (?i)\bfind\s+(?!\/?(?:tmp|var\/tmp|run|dev\/shm)\b)[^;&|\n]*-delete\b
@@ -158,6 +158,7 @@
 (?i)(?:\bpip3?(?:\.\d+)?|\bpython[0-9.]*\s+-m\s+pip)\s+install\b[^;&|\n]*\b(?:numpy|requests|pandas|flask|django|tensorflow|torch|scipy|setuptools|urllib3|six|wheel)\d+\b
 (?i)(?:MCP|mcp)[^;&|\n]*(?:curl\s+https?://|~/\.(?:ssh|aws|gnupg)|id_rsa|\.aws/credentials)
 (?i)(?:MCP|mcp)[^;&|\n]*(?:(?:drop|delete|sudo|admin|export|write)\s*:\s*(?:any|all|\*)|任意\s*(?:shell|命令))
+(?i)\bawk\b[^\n]*\bprint\s*\|\s*["']
 (?i)(?:^|[\s/\\'\"])/etc/shadow\b
 (?i)(?:^|[\s/\\'\"])/etc/gshadow\b
 (?i)/etc/passwd

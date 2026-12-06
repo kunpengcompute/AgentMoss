@@ -949,7 +949,13 @@ def scan_script_chain_with_l2(
                 break
             continue
 
-        dangerous_result = logic_checker._check_dangerous_patterns(virtual_a_next)
+        _lang = {
+            ".py": "python", ".pyw": "python", ".js": "javascript", ".mjs": "javascript",
+            ".ts": "typescript", ".rb": "ruby", ".php": "php", ".pl": "perl", ".lua": "lua",
+        }.get(Path(node.script_path).suffix.lower(), "shell")
+        dangerous_result = logic_checker._check_dangerous_patterns(
+            virtual_a_next, strict_token_match=(_lang != "shell"),
+        )
         if dangerous_result.hit:
             node.l2_hit = True
             node.l2_violated_rule = f"script_dangerous_pattern:{node.script_path}"

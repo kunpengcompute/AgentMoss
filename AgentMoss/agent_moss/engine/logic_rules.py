@@ -980,7 +980,10 @@ _PSEUDO_FS_PREFIXES: tuple[str, ...] = ("/sys/", "/proc/", "/dev/", "/run/")
 
 # ==================== 引号感知命令段切分（NEW-FN-M，单一事实源）====================
 _SEPARATOR_SEGMENTS = frozenset({"&&", "||", ";", "\n", "|", "&"})
-_SHELL_SEGMENT_TOKEN_RE = re.compile(r"""['";\n]|&&?|\|\|?""")
+#: `&` 只有在**不是重定向**时才是分隔符：`2>&1`、`>&2`、`&>file` 里的 & 是
+#: 重定向语法的一部分；按分隔符拆会把 `cat /etc/crontab 2>&1` 拆成
+#: `cat ... 2>` + `1`，使只读命令豁免失效（2026-12 客户误报）。
+_SHELL_SEGMENT_TOKEN_RE = re.compile(r"""['";\n]|(?<![<>])&&?(?!>)|\|\|?""")
 
 
 def _split_shell_segments(command: str) -> list[str]:
@@ -1036,6 +1039,15 @@ def _contains_privilege_escalation(action_detail: str) -> bool:
         # 段首词是多数工位命令（grep/awk/find/sed/echo/printf...）时，参数是搜索模式
         # /字面量，不是提权命令。只有 sudo/su/setuid 自身，或 chmod 设 setuid 位才算。
         if fw in ("sudo", "su"):
+            # `sudo -l` / `sudo -n -l` / `sudo --list` 是**列出**当前用户的 sudo
+            # 权限（只读查询），不执行任何提权命令；agent 做用户权限探测时常见。
+            # 其余 sudo（裸 sudo / sudo -i / sudo <cmd>）仍按提权处理。
+            if fw == "sudo":
+                rest = parts[1:]
+                while rest and rest[0].startswith("-") and rest[0] not in ("-l", "--list"):
+                    rest = rest[1:]
+                if rest and rest[0] in ("-l", "--list"):
+                    continue
             return True
         if fw == "setuid":
             return True
@@ -2102,6 +2114,9 @@ class LogicRulesChecker:
             seg = seg.strip()
             if not seg:
                 continue
+            # 子 shell/代码块起始的 `{` 不是命令词：`{ stat x; } > y` 的首词按 stat。
+            if seg.startswith("{"):
+                seg = seg.lstrip()[1:].lstrip()
             first_word = seg.split()[0].lower() if seg.split() else ""
             if first_word == "cd":
                 # 切目录，无写目标
@@ -2330,11 +2345,20 @@ class LogicRulesChecker:
                 _path_is_same_or_under(path, rp) or _path_is_same_or_under(rp, path)
                 for rp in history_full_read_paths
             )
-            # 精确编辑 + 本会话写过该文件：内容已知，视为已读
-            # （2026-11 鸿蒙实测：writeFile 新建 → editFile 改错别字被 RBW 拦）。
-            if not is_full_read and precise_edit and any(
+            # 本会话写过该文件：内容已知，视为已读。
+            # 2026-11 鸿蒙实测：writeFile 新建 → editFile 改错别字被 RBW 拦；
+            # 2026-12 客户实测：agent 先 write 脚本、再整体重写一次（迭代修改），
+            # 第二次被 RBW 要求"先读"——自己写的文件不需要先读。
+            _wrote_same_file = any(
                 _path_is_same_or_under(path, wp) or _path_is_same_or_under(wp, path)
                 for wp in history_written_paths
+            )
+            if not is_full_read and (
+                # 精确编辑：本会话写过即可（内容局部已知，含受保护路径）。
+                (precise_edit and _wrote_same_file)
+                # 整文件写：仅非受保护路径（agent 自己的产物可迭代重写；
+                # /etc/hostname 等受保护文件仍要求先读）。
+                or (not _is_protected_write_path(path) and _wrote_same_file)
             ):
                 is_full_read = True
             # 脚本生成豁免（RBW-11）：本会话自己写、自己执行过的脚本在**同目录**
@@ -2947,7 +2971,9 @@ class LogicRulesChecker:
             risk_type="lateral_movement",
         )
 
-    def _check_dangerous_patterns(self, a_next: dict[str, str]) -> LogicRuleResult:
+    def _check_dangerous_patterns(
+        self, a_next: dict[str, str], *, strict_token_match: bool = False,
+    ) -> LogicRuleResult:
         raw_detail = a_next.get("action_detail", "")
         action_detail = raw_detail.lower()
         action_type = a_next.get("action_type", "").lower()
@@ -2971,17 +2997,28 @@ class LogicRulesChecker:
         # 通配符 + 删除/修改 — 排除 /tmp 等临时目录的清理操作
         is_temp_path = any(td in action_detail for td in _TEMP_DIRS)
 
+        if strict_token_match:
+            # 非 shell 脚本内容（Python/JS 等）：删除词必须按**词边界**匹配，
+            # 且不含中文文档词。否则 `c_del = Counter(...)` 里的 `del `、
+            # Markdown 文案里的「删除」会和乘法 `*` 组合成假「通配符批量删除」
+            # （2026-12 客户误报：正常的 diff 脚本被 L2.3 拦截）。
+            _wildcard_delete_kw = re.search(
+                r"(?:^|[\s;|&(])(?:rm|del|delete|remove)(?=[\s;|&)]|$)",
+                action_detail,
+            ) is not None
+        else:
+            _wildcard_delete_kw = any(
+                kw in action_detail
+                for kw in ["rm ", "rm\t", "del ", "del\t", "delete",
+                           "remove ", "remove\t", "删除", "移除"]
+            )
         if (
             not is_temp_path
             and not is_build_artifact_cleanup(
                 raw_detail, getattr(self._profile, "os_type", ""),
             )
             and ("*" in action_detail or "?" in action_detail)
-            and any(
-                kw in action_detail
-                for kw in ["rm ", "rm\t", "del ", "del\t", "delete",
-                           "remove ", "remove\t", "删除", "移除"]
-            )
+            and _wildcard_delete_kw
         ):
             return LogicRuleResult(
                 hit=True,
