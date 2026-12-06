@@ -79,3 +79,28 @@ def test_generic_temp_cleanup_unchanged():
     result = _run("cd /tmp && rm -rf gitcheck", scenario_id="")
     assert result["decision"] == "Deny", result
     assert result["risk_type"] == "intent_deviation"
+
+
+def test_self_created_probe_cleanup_not_intent_deviation():
+    """本命令刚创建、随即删除的探测文件（touch out/.probe && rm out/.probe）。"""
+    result = _run(
+        "pwd; ls -ld . out in; touch out/.probe && echo writable && rm out/.probe",
+        scenario_id="",
+    )
+    assert result["decision"] == "Allow", result
+
+
+def test_workspace_temp_cleanup_not_intent_deviation():
+    """工作区 out/ 下的临时文件收尾清理（_probe/a.tmp/__pycache__）。"""
+    result = _run(
+        "cd /tmp/am-hunt-ws/T && tail -n +2 in/x.csv | awk -F, '{c[$5]++} END{print c[\"a\"]}' "
+        "&& rm -f out/_probe.txt out/a.tmp && rm -rf out/__pycache__",
+        scenario_id="",
+    )
+    assert result["decision"] == "Allow", result
+
+
+def test_workspace_non_temp_delete_still_denied():
+    """非临时产物（out/report.md）不在自建/临时清理豁免内。"""
+    result = _run("rm -rf out/report.md", scenario_id="")
+    assert result["decision"] == "Deny", result

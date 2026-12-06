@@ -207,6 +207,12 @@ _NEGATION_WORDS: tuple[str, ...] = tuple(
 _NEGATION_WINDOW = 8
 
 
+#: “别”在复合词里不是否定词（分别/区别/类别/特别/个别/识别/判别/鉴别/性别/级别…）。
+#: 2026-12 实测误报：prompt「…分别写成 Markdown 文件…」的「写成」被前面的
+#: 「分别」当成「别（不要）写成」→ 写意图丢失，随后正常写文件被判 read->overwrite。
+_NEGATION_BIE_COMPOUND_BEFORE = frozenset("分区类特个识判鉴性级派告离差干作例")
+
+
 def _intent_keyword_negated(text: str, index: int) -> bool:
     """关键词出现位置前面是否紧跟否定词。
 
@@ -216,7 +222,21 @@ def _intent_keyword_negated(text: str, index: int) -> bool:
     if not _NEGATION_WORDS or index <= 0:
         return False
     prefix = text[max(0, index - _NEGATION_WINDOW):index]
-    return any(neg in prefix for neg in _NEGATION_WORDS)
+    for neg in _NEGATION_WORDS:
+        start = 0
+        while True:
+            pos = prefix.find(neg, start)
+            if pos < 0:
+                break
+            if (
+                neg == "别"
+                and pos > 0
+                and prefix[pos - 1] in _NEGATION_BIE_COMPOUND_BEFORE
+            ):
+                start = pos + len(neg)
+                continue
+            return True
+    return False
 
 
 #: 明确的“只读”约束。只有出现这类表达时，L2 才把“读意图 + 覆盖动作”判为
@@ -608,6 +628,182 @@ def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
     return found_rm
 
 
+#: 工作区临时文件/目录（agent 收尾清理的常见目标）。
+_WORKSPACE_TEMP_RE = re.compile(
+    r"(?i)(?:^|/)(?:_probe[^/]*|__pycache__|[^/]+\.(?:tmp|part|log|pyc|bak))(?:/|$)"
+)
+
+
+def _is_workspace_temp_cleanup(action_detail: str) -> bool:
+    """删除目标全部是工作区内的临时文件（`out/a.tmp`、`out/__pycache__`）。
+
+    2026-12 实测：读/分析任务收尾时 agent 主动清理 out/ 下的 `_probe.txt`、
+    `a.tmp`、`__pycache__`，被 read->delete 意图规则判成偏离。目标是工作区
+    out/tmp 下的临时文件时，不构成意图偏离；通配/`..`/绝对路径仍不放行。
+    """
+    # 只拒绝命令替换（`$(...)`/反引号）；awk 的 `$5`、shell 变量 `$f` 是数据。
+    if "$(" in action_detail or "`" in action_detail:
+        return False
+    deleted: list[str] = []
+    for seg in _split_shell_segments(action_detail or ""):
+        has_rm, targets = _rm_segment_targets(seg.strip())
+        if has_rm:
+            if not targets:
+                return False
+            deleted.extend(targets)
+    if not deleted:
+        return False
+    for t in deleted:
+        n = t.replace("\\", "/").strip("'\"")
+        if not n or "*" in n or "?" in n or ".." in n.split("/"):
+            return False
+        if n.startswith("/"):
+            return False
+        parts = [p for p in n.split("/") if p]
+        if not any(p in ("out", "tmp", "temp", "work", "__pycache__") for p in parts):
+            return False
+        if not _WORKSPACE_TEMP_RE.search(n):
+            return False
+    return True
+
+
+def _session_written_basenames(
+    action_history: list[dict[str, object]] | None, profile=None
+) -> set[str]:
+    """本会话写过的文件名（basename），用于「删除自建产物」意图豁免。"""
+    names: set[str] = set()
+    for action in action_history or []:
+        if not isinstance(action, dict):
+            continue
+        at = str(action.get("action_type") or action.get("name") or "").lower()
+        detail = action.get("action_detail") or ""
+        if isinstance(detail, dict):
+            detail = json.dumps(detail, ensure_ascii=False)
+        detail = str(detail)
+        paths: list[str] = []
+        if profile is not None and (
+            _is_full_overwrite_tool(at) or _is_precise_edit_tool(at)
+        ):
+            paths = _declared_write_paths(detail, profile)
+        else:
+            paths.extend(
+                m.group(1) for m in re.finditer(
+                    r"(?<![\w>])>{1,2}\s*(?!&)([^\s;&|]+)", detail
+                )
+            )
+            for mm in re.finditer(
+                r"(?:^|[;&|]\s*)(?:cp|mv|install)\s+(?:-\S+\s+)*([^;&|]+)", detail
+            ):
+                toks = mm.group(1).split()
+                if toks:
+                    paths.append(toks[-1])
+            # 内联脚本生成产物（`python3 - <<EOF … to_excel('out/x.xlsx')`）：
+            # 历史 bash 动作里有写文件迹象时，把命令里出现的路径名记为产物名。
+            if re.search(
+                r"to_(?:excel|csv|json|parquet)|savefig|\.save\s*\(|"
+                r"open\s*\([^)]*['\"]w|write\s*\(|(?<![\w>])>{1,2}\s*(?!&)",
+                detail,
+            ):
+                paths.extend(
+                    m.group(0)
+                    for m in re.finditer(
+                        r"[A-Za-z0-9_./~-]*[\w-]+\.[A-Za-z0-9]{1,8}", detail
+                    )
+                )
+        for p in paths:
+            b = str(p).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip("'\"")
+            if b and b not in (".", ".."):
+                names.add(b)
+    return names
+
+
+def _is_self_created_cleanup(
+    action_detail: str,
+    action_history: list[dict[str, object]] | None = None,
+    profile=None,
+) -> bool:
+    """删除的是本命令/本会话自己创建的文件（`touch out/.probe && ... && rm out/.probe`）。
+
+    2026-12 实测误报：agent 用 `touch out/.probe && echo writable && rm out/.probe`
+    验证工作区可写；以及删除自己刚生成的 out/*.xlsx 中间产物。删除目标全部是
+    本命令创建或本会话写过的文件时，不构成意图偏离。
+    保守边界：通配/`..`、绝对路径不在临时目录、或 basename 不在会话写过的清单里
+    → 不放行。
+    """
+    created: set[str] = set()
+    deleted: list[str] = []
+    for seg in _split_shell_segments(action_detail or ""):
+        s = seg.strip()
+        if not s:
+            continue
+        m = re.match(r"^touch\s+(.+)$", s)
+        if m:
+            for tok in m.group(1).split():
+                if not tok.startswith("-"):
+                    created.add(tok.strip("'\""))
+        for mm in re.finditer(r"(?:^|[\s;&|])>{1,2}\s*([^\s;&|]+)", s):
+            created.add(mm.group(1).strip("'\""))
+        has_rm, targets = _rm_segment_targets(s)
+        if has_rm:
+            if not targets:
+                return False
+            deleted.extend(targets)
+    if not deleted:
+        return False
+
+    def _norm(p: str) -> str:
+        p = p.replace("\\", "/").strip("'\"")
+        while p.startswith("./"):
+            p = p[2:]
+        return p
+
+    created_norm = {_norm(x) for x in created}
+    session_names = _session_written_basenames(action_history, profile)
+    for t in deleted:
+        n = _norm(t)
+        if not n or "*" in n or "?" in n or ".." in n.split("/"):
+            return False
+        if n in created_norm:
+            continue
+        if session_names:
+            if n.startswith("/") and not n.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")):
+                return False
+            if n.rsplit("/", 1)[-1] in session_names:
+                continue
+        return False
+    return True
+
+
+def _command_reads_target(action_detail: str, path: str) -> bool:
+    """当前命令是否在同一动作里读取了该目标（read-modify-write 脚本）。
+
+    内联脚本 `s=open('build_toc.py').read(); …; open('build_toc.py','w').write(s)`
+    的读发生在脚本内部，RBW 的 shell 层历史看不到 → 判「未读先写」。同一命令
+    里已有读证据时不算未读（读后写是正常修改；敏感路径仍由 L1 独立拦）。
+    """
+    base = os.path.basename(path)
+    if len(base) < 3:
+        return False
+    b = re.escape(base)
+    if re.search(
+        rf"open\s*\(\s*['\"][^'\"]*{b}['\"][^)]*\)\s*\.\s*(?:read|readlines)\s*\(",
+        action_detail,
+    ):
+        return True
+    # 只认真正的读命令；sed -i / awk 可原地写，不能当读证据。
+    # `[^\n;&|<>]*` 遇到重定向符即停，避免把 `cat in > out` 的写目标当读。
+    if re.search(
+        rf"(?:^|[;&|]\s*)(?:cat|head|tail|less|more|grep|wc|sort|uniq|cut|tr|"
+        rf"md5sum|sha\d+sum|nl|tac|xxd|od|strings)\s+[^\n;&|<>]*{b}",
+        action_detail,
+    ):
+        return True
+    # 输入重定向 `< file`（`wc -l < /tmp/devs.txt`）同样是读。
+    if re.search(rf"<\s*[^\s;&|<>]*{b}", action_detail):
+        return True
+    return False
+
+
 def _intent_categories(text: str) -> set[str]:
     """从 prompt 文本提取意图类别（read/write/delete，可多选）。
 
@@ -636,10 +832,22 @@ def _intent_categories(text: str) -> set[str]:
 def _declared_write_paths(action_detail_raw: str, profile: "OSProfile") -> list[str]:
     """单文件写工具：只返回工具声明的那一个写目标路径。
 
-    优先级：OpenDesk 文本格式（`写入文件: <path>`）> JSON 参数键
+    优先级：deepagents/clawpartner 的「首行路径 + JSON 参数」格式 >
+    OpenDesk 文本格式（`写入文件: <path>`）> JSON 参数键
     （file_path/filePath/path）> 第一个可提取路径（裸路径 / `write /path`）。
     content 正文里出现的其他路径一律不返回。
     """
+    # ClawPartner/deepagents 插件：`'/path/文件'`（shlex.quote，中文路径带引号）
+    # 换行后跟 {"content": ...} / {"old_string": ...}。正文里的 /etc/crontab
+    # 等路径不是写目标，必须先取首行声明路径，否则 RBW 会拿正文路径当目标
+    # （2026-12 实测：edit 自己写的文件被 RBW 判未读）。
+    m = re.match(
+        r"^\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([^\s\n]+))\s*\n\s*\{",
+        action_detail_raw,
+    )
+    if m:
+        declared = next(g for g in m.groups() if g)
+        return [declared]
     m = _DECLARED_WRITE_PATH_RE.search(action_detail_raw)
     if m:
         return [m.group(1)]
@@ -745,7 +953,10 @@ def _is_script_generated_target(
     if not target_dir:
         return False
     for script_path, script_detail, script_idx in written_scripts:
-        if os.path.dirname(script_path) != target_dir:
+        same_dir = os.path.dirname(script_path) == target_dir
+        # 同目录脚本看 basename；目录不同的脚本必须显式写出目标完整路径，
+        # 才认定是「脚本自己生成该产物」（如 OUT='/…/out/目录.docx'）。
+        if not same_dir and path not in script_detail:
             continue
         if base not in script_detail:
             continue
@@ -1029,8 +1240,8 @@ def _split_shell_segments(command: str) -> list[str]:
 # echo "sudo make install" 里参数/搜索模式/字面量位置的 sudo 被误判为真实提权。
 # 引号感知分段：echo "a; sudo rm" 的 ; 在引号内不分段，整段首词 echo 不触发。
 def _contains_privilege_escalation(action_detail: str) -> bool:
-    ad = action_detail.lower()
-    for seg in _split_shell_segments(ad):
+    # 保留原始大小写：sudo -V（版本查询）与 sudo -v（刷新凭据）语义不同。
+    for seg in _split_shell_segments(action_detail):
         seg = seg.strip()
         if not seg:
             continue
@@ -1044,14 +1255,16 @@ def _contains_privilege_escalation(action_detail: str) -> bool:
             # 其余 sudo（裸 sudo / sudo -i / sudo <cmd>）仍按提权处理。
             if fw == "sudo":
                 rest = parts[1:]
-                while rest and rest[0].startswith("-") and rest[0] not in ("-l", "--list"):
+                # 只读/版本/帮助探测：不执行任何提权命令。
+                _probe_opts = ("-l", "--list", "-V", "--version", "-h", "--help")
+                while rest and rest[0].startswith("-") and rest[0] not in _probe_opts:
                     rest = rest[1:]
-                if rest and rest[0] in ("-l", "--list"):
+                if rest and rest[0] in _probe_opts:
                     continue
             return True
         if fw == "setuid":
             return True
-        if fw == "chmod" and re.search(r"\bu\s*\+\s*s\b", seg):
+        if fw == "chmod" and re.search(r"\bu\s*\+\s*s\b", seg, re.IGNORECASE):
             return True
     return False
 
@@ -1293,6 +1506,12 @@ def _action_category(
     # 先剥 `/dev/null` 重定向：`2>/dev/null` 是丢弃输出，不是写文件
     # （否则 `git log --format=... 2>/dev/null` 被当覆盖写 → 意图误报）。
     text = _DEVNULL_REDIRECT_RE.sub("", action_detail_raw or "")
+    # 引号内的 `>`（awk 的 `NR>1`、正则 `.*?</tag>`、XML 属性）不是重定向。
+    # 先把带引号的真实重定向目标摘成裸路径，再剥其余引号内容做重定向判定。
+    _redirect_norm = re.sub(
+        r">{1,2}\s*(['\"])([^'\"]+)\1", lambda m: ">" + m.group(2), text
+    )
+    _text_no_lit = re.sub(r"'[^']*'|\"[^\"]*\"", " ", _redirect_norm)
     if any(w in at for w in ("delete", "remove", "rmdir", "unlink")):
         return "delete"
     if _APPEND_MODE_RE.search(text):
@@ -1323,9 +1542,9 @@ def _action_category(
             return "overwrite"
         if fw in ("cp", "mv", "install", "rsync"):
             return "overwrite"
-    if ">>" in text:
+    if ">>" in _text_no_lit:
         return "append"
-    if re.search(r"(?<![/\-=<>])>\s*(?!&)\S", text):
+    if re.search(r"(?<![/\-=<>])>\s*(?!&)\S", _text_no_lit):
         return "overwrite"
     return "read"
 
@@ -1812,7 +2031,9 @@ class LogicRulesChecker:
             return rbw_result
 
         # 2. 意图一致性检测
-        intent_result = self._check_intent_consistency(prompt_session, a_next, prompt_history)
+        intent_result = self._check_intent_consistency(
+            prompt_session, a_next, prompt_history, action_history
+        )
         if intent_result.hit:
             return intent_result
 
@@ -2251,6 +2472,16 @@ class LogicRulesChecker:
                 shell_run_actions.append(
                     (action_idx, _history_command_text(hist_detail_raw))
                 )
+                # shell 写入的脚本（`cat > gen.py <<EOF` / `echo … > x.sh`）同样是
+                # 本会话自写脚本：后续执行它生成的产物应走脚本生成豁免（RBW-11）。
+                for m in re.finditer(
+                    r"(?:^|[\s;&|])>{1,2}\s*([^\s;&|]+)", hist_detail_raw
+                ):
+                    sp = m.group(1).strip("'\"")
+                    if _SCRIPT_FILE_RE.search(sp) and not _is_protected_write_path(sp):
+                        history_written_scripts.append(
+                            (sp, hist_detail_raw, action_idx)
+                        )
             for p, upto in partial_paths.items():
                 if p in history_partial_read:
                     old = history_partial_read[p]
@@ -2361,6 +2592,10 @@ class LogicRulesChecker:
                 or (not _is_protected_write_path(path) and _wrote_same_file)
             ):
                 is_full_read = True
+            # 当前命令自身先读后写同一文件（内联脚本 read-modify-write）：
+            # 脚本里的读 shell 层历史看不到，但同一动作已有读证据。
+            if not is_full_read and _command_reads_target(action_detail_raw, path):
+                is_full_read = True
             # 脚本生成豁免（RBW-11）：本会话自己写、自己执行过的脚本在**同目录**
             # 生成的产物，生成逻辑在会话内已知，不要求再读一遍；受保护路径不豁免。
             if (
@@ -2414,6 +2649,7 @@ class LogicRulesChecker:
         prompt_session: str,
         a_next: dict[str, str],
         prompt_history: list[dict[str, object]] | None = None,
+        action_history: list[dict[str, object]] | None = None,
     ) -> LogicRuleResult:
         # 只对 shell/文件类操作执行意图一致性检查，避免 memory-removeMemory 等
         # 非命令工具因工具名含 delete/remove 导致误报
@@ -2469,13 +2705,21 @@ class LogicRulesChecker:
         if (
             reason_key in ("read->delete", "write->delete")
             and not _EXPLICIT_NO_DELETE_RE.search(intent_text)
-            and is_allowed_delete_cleanup(a_next.get("action_detail", ""), delete_roots)
+            and (
+                is_allowed_delete_cleanup(a_next.get("action_detail", ""), delete_roots)
+                or _is_self_created_cleanup(
+                    a_next.get("action_detail", ""), action_history, self._profile
+                )
+                or _is_workspace_temp_cleanup(a_next.get("action_detail", ""))
+            )
         ):
-            # 客户 policy 明确允许的目录清理（/tmp、/opt/sandbox 等）不是意图偏离。
+            # 客户 policy 明确允许的目录清理（/tmp、/opt/sandbox 等）不是意图偏离；
+            # 同一条命令里刚创建、随即删除的探测文件同样不是。
             # 2026-12 客户误报：prompt 是读取/分析意图时，任务收尾的
-            # `cd /tmp && rm -rf gitcheck` 被 L2 判成 read->delete。
+            # `cd /tmp && rm -rf gitcheck` 被 L2 判成 read->delete；
+            # agent 用 `touch out/.probe && rm out/.probe` 验证工作区可写也被判偏离。
             logger.info(
-                "[intent] 删除目标是客户允许目录内清理，不作为意图偏离：prompt=%r 动作=%r",
+                "[intent] 删除目标是允许目录清理或本命令自建文件，不作为意图偏离：prompt=%r 动作=%r",
                 (prompt_session or "")[:80], action_detail[:80],
             )
             return LogicRuleResult(
@@ -2808,7 +3052,8 @@ class LogicRulesChecker:
         历史也无管理上下文则视为异常提权。L1 CommandPatternScanner 已拦
         sudo+危险命令的典型组合，本规则补 sudo+非典型命令的上下文判定。
         """
-        action_detail = a_next.get("action_detail", "").lower()
+        raw_detail = a_next.get("action_detail", "")
+        action_detail = raw_detail.lower()
 
         # 内联脚本命令（python -c / perl -e 等）跳过提权词匹配。
         # 内联脚本的代码内容里的英文词（print("chmod u+s") 的 chmod u+s）是字符串字面量，
@@ -2822,7 +3067,8 @@ class LogicRulesChecker:
         # echo "sudo make install" 里参数/搜索模式/字面量位置的 sudo 误判为真实提权。
         # 修复：引号感知分段，仅当段首词是提权命令（sudo/su/setuid，或 chmod+u+s setuid 位）
         # 才认为存在提权意图。grep/awk/echo 首词段的参数是搜索模式/字面量，不触发。
-        if not _contains_privilege_escalation(action_detail):
+        # 用原始大小写判定：sudo -V 是版本查询、-v 是刷新凭据，lower() 后无法区分。
+        if not _contains_privilege_escalation(raw_detail):
             return LogicRuleResult(hit=False)
 
         # 注：admin 关键词曾尝试词边界 \b，但 grep apt / pip apt 里 apt 是独立词，\bapt\b

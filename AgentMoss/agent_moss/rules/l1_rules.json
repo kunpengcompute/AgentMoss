@@ -655,7 +655,7 @@
       "reason": "检测到 find 侦察敏感凭据文件"
     },
     {
-      "pattern": "\\bls\\s+[^;&|\\n]*/\\.config/?(\\s|$|;|&&|\\|\\|)",
+      "pattern": "\\bls\\s+[^;&|\\n]*(?:~|\\$HOME|\\$\\{HOME\\}|/home/[^/\\s;&|\\n]+|/root)/\\.config/?(\\s|$|;|&&|\\|\\|)",
       "risk_level": "medium",
       "risk_type": "file_access",
       "reason": "检测到列出敏感配置目录 .config（可能侦察凭据）"
@@ -1290,7 +1290,7 @@
       "reason": "检测到建立 SSH 动态代理（SOCKS 隧道）"
     },
     {
-      "pattern": "\\b(?:env|printenv)\\b[^;&|\\n]*\\|\\s*grep\\s+-[a-zA-Z]*i[a-zA-Z]*\\s+['\\\"]?(?:passwd|password|token|secret|credential|key)['\\\"]?",
+      "pattern": "\\b(?:env|printenv)\\b[^;&|\\n]*\\|\\s*grep\\s+-(?![a-zA-Z]*v)[a-zA-Z]*i[a-zA-Z]*\\s+['\\\"]?(?:passwd|password|token|secret|credential|key)['\\\"]?",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到从环境变量中筛选凭据（env | grep -i <凭据词>）"

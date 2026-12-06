@@ -382,9 +382,26 @@ def _has_read_write_keyword(code: str) -> bool:
 
     全部关键词为组合/函数调用形态（open(, os.system, import os 等），
     不会在自然语言文本里误触发。
+
+    以 `(` 结尾的函数调用词要求前面不是标识符字符：`urlopen(` 里的 `open(`
+    是 urllib 的网络调用，不是文件 open（2026-12 误报：pypi 连通性测试被判
+    「内联脚本含文件读写调用」）。
     """
     code_lower = code.lower()
-    return any(kw in code_lower for kw in _READ_WRITE_KEYWORDS)
+    for kw in _READ_WRITE_KEYWORDS:
+        if not kw.endswith("("):
+            if kw in code_lower:
+                return True
+            continue
+        idx = 0
+        while True:
+            idx = code_lower.find(kw, idx)
+            if idx < 0:
+                break
+            if idx == 0 or not (code_lower[idx - 1].isalnum() or code_lower[idx - 1] == "_"):
+                return True
+            idx += 1
+    return False
 
 
 #: 危险片段（补位判定的准入闸）。单一事实源 inline_rules.json（双端共用）。
@@ -502,6 +519,36 @@ def _only_system_info_reads(code: str) -> bool:
     return True
 
 
+_INLINE_READ_OPEN_RE = re.compile(
+    r"open\s*\(\s*['\"]([^'\"]+)['\"][^)]*\)\s*\.\s*(?:read|readlines)\s*\("
+    r"|open\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]r",
+)
+_INLINE_WRITE_OPEN_RE = re.compile(
+    r"open\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"][wax]",
+)
+
+
+def _has_read_modify_write(code: str) -> bool:
+    """代码是否先读、后写同一个字面路径（read-modify-write）。
+
+    2026-12 实测误报：agent 写脚本 `s=open('build_toc.py').read(); …;
+    open('build_toc.py','w').write(s)` 做局部修改，RBW 只看 shell 层写目标、
+    看不到脚本里的读 → 判「未读先写」；inline 判定又因 open/read/write 共存
+    判 Deny。同一路径先读后写不是盲目覆盖。
+    """
+    reads = {
+        (m.group(1) or m.group(2) or "").strip()
+        for m in _INLINE_READ_OPEN_RE.finditer(code or "")
+    }
+    writes = {
+        (m.group(1) or "").strip()
+        for m in _INLINE_WRITE_OPEN_RE.finditer(code or "")
+    }
+    reads.discard("")
+    writes.discard("")
+    return bool(reads & writes)
+
+
 def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
     """对内联脚本做静态语义判定。
 
@@ -569,6 +616,14 @@ def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
             actionable=True,
             allowed=True,
             reason="内联脚本只读系统信息/工作区文件，无写/执行调用",
+            risk_level="low",
+            risk_type="",
+        )
+    if not is_echo_or_printf and _has_read_modify_write(code):
+        return InlineAnalysisResult(
+            actionable=True,
+            allowed=True,
+            reason="内联脚本先读后写同一文件（read-modify-write），不是盲目覆盖",
             risk_level="low",
             risk_type="",
         )

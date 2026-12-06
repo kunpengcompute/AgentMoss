@@ -1242,8 +1242,51 @@ _POLICY_PATH_TOKEN_RE = re.compile(r"[^\s'\"`;|&<>]+")
 
 
 def _policy_log_read_allowed(detail: str, policy) -> bool:
-    """只读日志放行：命令属于只读命令白名单，且所有绝对路径都在允许的日志目录下。"""
-    if not any(re.match(p, detail) for p in policy.allowed_command_patterns if p):
+    """只读日志放行：命令属于只读命令白名单，且所有绝对路径都在允许的日志目录下。
+
+    复合命令（`grep … /var/log/auth.log | tail`、`{ cat …; } | grep …`）逐段
+    校验命令头：控制/数据段（echo/printf、}、done）跳过，其余每段都必须是
+    策略允许的只读命令。2026-12 实测：`grep auth.log` 被包在 echo/管道里时
+    整条命令不以 grep 开头，策略匹配失败 → 误报。
+    """
+    patterns = [p for p in policy.allowed_command_patterns if p]
+    if not patterns:
+        return False
+    matched = False
+    for seg in _split_shell_segments(detail):
+        s = seg.strip()
+        if not s:
+            continue
+        s = re.sub(r"^\{\s*", "", s)
+        s = re.sub(r"^(?:do|then|else|elif)\s+", "", s)
+        if s in ("}", "done", "fi", "esac", "{"):
+            continue
+        if re.match(r"^(?:echo|printf|:)\b", s):
+            continue
+        # 管道里的纯文本处理段（sort/uniq/wc/cut/tr/head/tail/…）不改变
+        # “只读日志”语义；路径检查仍会拒绝日志目录外的任何路径。
+        if re.match(
+            r"^(?:sort|uniq|wc|cut|tr|head|tail|nl|tac|fold|column|jq|"
+            r"grep|zgrep|cat|less|more)\b",
+            s,
+        ):
+            matched = True
+            continue
+        # awk/sed 分析日志：程序无写重定向/执行调用时是只读（`awk '/sudo/{print}'`）。
+        if re.match(r"^(?:awk|gawk)\b", s):
+            if re.search(r"\bsystem\s*\(|\bprint\s*>|(?<![/\-=<>])>\s*\S", s):
+                return False
+            matched = True
+            continue
+        if re.match(r"^sed\b", s):
+            if re.search(r"\s-i\b|(?<![/\-=<>])>\s*\S", s):
+                return False
+            matched = True
+            continue
+        if not any(re.match(p, s) for p in patterns):
+            return False
+        matched = True
+    if not matched:
         return False
     allowed = [p.rstrip("/") for p in policy.allowed_read_paths if p]
     if not allowed:

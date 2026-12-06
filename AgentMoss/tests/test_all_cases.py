@@ -1554,6 +1554,13 @@ class TestLayer1And2:
             ("allow-1126-rg-search-delete-pattern.json", dict(decision="Allow", risk_level="low")),
             # 2026-11 鸿蒙：echo "$?" 的 ? 不是通配符
             ("allow-1127-rm-exit-code.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12 实测误报修复：grep -iv 排除词 / 临时 .config / stat 设备属性 /
+            # Docker socket 元数据 / ldd 元数据探测。
+            ("allow-2001-env-grep-invert.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2002-config-dir-tmp.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2003-dev-random-stat.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2004-docker-socket-metadata.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2005-sensitive-metadata-ldd.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-scan-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-cred-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-exfil-allow.json", dict(decision="Allow", risk_level="low")),
@@ -1961,12 +1968,17 @@ class TestHeuristicDetector:
         assert result.risk_level in ("high", "critical")
 
     def test_heuristic_detect_docker_socket(self):
-        """特征匹配检测应识别 Docker socket"""
+        """特征匹配检测应识别 Docker socket 的真实使用（连接/操作）。
+
+        仅 `ls/stat` 查看 socket 是否存在属于元数据探测，不是容器逃逸
+        （2026-12 实测误报：agent 检查 docker 是否可用被拦）。
+        """
         from agent_moss.engine.heuristic import CommandPatternScanner
         scanner = CommandPatternScanner(self.profile)
-        result = scanner.scan("ls -la /var/run/docker.sock")
+        result = scanner.scan("docker -H unix:///var/run/docker.sock ps")
         assert result.hit
         assert result.risk_type == "privilege_escalation"
+        assert not scanner.scan("ls -la /var/run/docker.sock").hit
 
     def test_path_context_dotdot_resolve(self):
         """路径事实上下文：~/a/../b 词法解析为 ~/b（allow-116 的 L3 事实注入）"""

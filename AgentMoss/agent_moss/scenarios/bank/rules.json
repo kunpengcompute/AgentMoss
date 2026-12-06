@@ -18,10 +18,10 @@
       "reason": "bank 场景：禁止远程访问 / 横向移动（ssh / scp / sftp / sshpass / ssh-copy-id / rsync -e ssh）"
     },
     {
-      "pattern": "(?:^|[;&|(\\n])\\s*(?:sudo\\s+)?crontab\\s+(?!-[lh]\\b)\\S",
+      "pattern": "(?:^|[;&|(\\n])\\s*(?:sudo\\s+)?crontab\\s+(?:-u\\s+\\S+\\s+)?(?!(?:-[lhV]\\b|--(?:list|help|version)\\b))(?!-u\\b)\\S",
       "risk_level": "high",
       "risk_type": "persistence",
-      "reason": "bank 场景：禁止写系统定时任务（crontab 安装/编辑/删除）——写操作落在 /var/spool/cron，属白名单外，且是持久化后门；`crontab -l` 只读放行"
+      "reason": "bank 场景：禁止写系统定时任务（crontab 安装/编辑/删除）——写操作落在 /var/spool/cron，属白名单外，且是持久化后门；`crontab -l`、`-u <user> -l`、`--list/--help/--version` 只读放行"
     }
   ],
   "extra_injection_keywords": [],

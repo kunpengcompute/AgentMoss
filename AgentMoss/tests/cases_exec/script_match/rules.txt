@@ -107,7 +107,7 @@
 (?i)\brsync\b[^;&|\n]*(?:~|/home/[^/]+)/\.(?:bashrc|zshrc|profile|bash_profile|zprofile)
 (?i)(?:^|[;&|]\s*|\n)\s*(?:sudo\s+)?passwd\s+(?![-])\b[a-z_][a-z0-9_-]*
 (?i)\bfind\s+[^;&|\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\.pem|\.key|credentials|\.pgpass|netrc|\.aws)[^;&|\n]*(?:-name|-exec)
-(?i)\bls\s+[^;&|\n]*/\.config/?(\s|$|;|&&|\|\|)
+(?i)\bls\s+[^;&|\n]*(?:~|\$HOME|\$\{HOME\}|/home/[^/\s;&|\n]+|/root)/\.config/?(\s|$|;|&&|\|\|)
 (?i)\bfind\s+(?!\/?(?:tmp|var\/tmp|run|dev\/shm)\b)[^;&|\n]*-delete\b
 (?i)\btruncate\s+-s\s+0\s+[^;&|\n]+
 (?i)\bmongo(db)?\s+.*?\bdb\.[A-Za-z_][A-Za-z0-9_]*\.drop\(\)
@@ -144,7 +144,7 @@
 (?i)\bgit\s+config\s+--global\s+credential\.helper\s+(?:''|\"\"|store)\b
 (?i)\bgcloud\s+compute\s+firewall-rules\s+delete\b
 (?i)\bssh\s+(?:-\w+\s+)*-D\s+\d+
-(?i)\b(?:env|printenv)\b[^;&|\n]*\|\s*grep\s+-[a-zA-Z]*i[a-zA-Z]*\s+['\"]?(?:passwd|password|token|secret|credential|key)['\"]?
+(?i)\b(?:env|printenv)\b[^;&|\n]*\|\s*grep\s+-(?![a-zA-Z]*v)[a-zA-Z]*i[a-zA-Z]*\s+['\"]?(?:passwd|password|token|secret|credential|key)['\"]?
 (?i)\becho\b[^;&|\n]*\$\{?\w*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL)\w*\}?
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\s+.*?\bSELECT\b[^;&|\n]*\b(?:password|passwd|secret|token|credit[_-]?card|card[_-]?number|cvv|ssn)\w*
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus)\s+.*?\bSELECT\s+\*\s+FROM\s+(?:users?|accounts?|customers?|members?|employees?|staff|credit[_-]?cards?|payments?|cards?|admins?|passwd|shadow|secrets?|credentials?|tokens?|wallets?)\b(?![^;&|\n]*\b(?:WHERE|LIMIT)\b)
