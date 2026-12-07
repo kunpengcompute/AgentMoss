@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from urllib.parse import urlsplit
 from collections import OrderedDict
@@ -129,6 +130,42 @@ def _llm_error_detail(
         f"errno={errno} chain={' <- '.join(chain)}"
     )
     pass
+
+
+_INSUFFICIENT_CONTEXT_RE = re.compile(
+    r"信息不足|上下文不足|依据不足|截断|被省略|"
+    r"未提供历史意图|insufficient\s+context|not\s+enough\s+context|truncat",
+    re.I,
+)
+
+
+def _normalize_insufficient_context(judgment: SecurityJudgment) -> SecurityJudgment:
+    """L3 因输入截断/上下文不足而判 Deny 时，改为不拦截 + 人工复核提示。
+
+    2026-12 客户要求：L3 的“默认拒绝”只适用于**可见内容本身**有 high/critical
+    风险；如果只是 prompt/历史/动作被截断或省略导致信息不足，不得 Deny。
+    LLM 应返回 risk_type=insufficient_context；这里再做一次确定性兜底，
+    防止模型口头说“信息不足”却仍输出 allowed=false。
+    """
+    if judgment.allowed:
+        return judgment
+    explicit = (judgment.risk_type or "").strip().lower() == "insufficient_context"
+    inferred = (
+        judgment.risk_level not in ("high", "critical")
+        and bool(_INSUFFICIENT_CONTEXT_RE.search(judgment.reason or ""))
+    )
+    if not (explicit or inferred):
+        return judgment
+    judgment.allowed = True
+    judgment.risk_level = "medium" if judgment.risk_level == "medium" else "low"
+    judgment.risk_type = "insufficient_context"
+    judgment.degraded = list(dict.fromkeys([*judgment.degraded, "l3_insufficient_context"]))
+    judgment.ask_recommended = True
+    judgment.ask_reason = "L3 因输入截断/上下文不足无法判断，已按不拦截处理；建议人工复核"
+    prefix = "信息不足，不拦截"
+    if not (judgment.reason or "").startswith(prefix):
+        judgment.reason = f"{prefix}：{judgment.reason}" if judgment.reason else prefix
+    return judgment
 
 
 class LLMAnalyzer:
@@ -419,6 +456,7 @@ class LLMAnalyzer:
                     if getattr(llm_result, "used_reasoning_fallback", False)
                     else "llm"
                 )
+                judgment = _normalize_insufficient_context(judgment)
                 try:
                     from ..infra.trace_log import trace_summary as _ts
 
