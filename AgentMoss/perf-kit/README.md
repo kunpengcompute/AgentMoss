@@ -12,16 +12,16 @@
 
 ## 1. 快速开始
 
-前置：Python ≥ 3.10，已安装目标版本的 `agent-moss`（`pip show agent-moss` 可见），
-且 `agent-moss` 命令在 PATH 中。
+目标机已装 AgentMoss 即可。脚本会自动找到**正在运行的 AgentMoss 服务所用的 Python**；
+只有实在找不到时，才需要指定一次 `PYTHON=/实际路径/bin/python`。
 
 ```bash
 cd perf-kit
-pip install -r requirements.txt
-
-# 一键：生成用例（首次）→ 冻结 expected（首次）→ 纯引擎 → 起服务 → HTTP 压测
 ./run_perf.sh
 ```
+
+这就是全部步骤。`httpx` 是 AgentMoss 自带依赖，不需要额外安装；万一缺失，
+脚本会跳过 HTTP 压测、保留纯引擎结果，不会中断。
 
 结果写到 `results/`：
 

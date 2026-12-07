@@ -2,14 +2,13 @@
 # perf-kit 一键跑测：冻结预期 → 纯引擎压测 → 起服务 → HTTP 压测。
 #
 # 用法：
-#   ./run_perf.sh                 # 首次会自动生成用例并冻结 expected
+#   ./run_perf.sh                 # 一条命令跑完（自动找 Python/agent-moss/基线）
 #   FREEZE=1 ./run_perf.sh        # 强制用当前版本重新冻结 expected
 #   DURATION=30 CONCURRENCY=1,4,8 ./run_perf.sh
 #   SKIP_HTTP=1 ./run_perf.sh     # 只跑纯引擎
 #
 # 环境变量：
-#   PYTHON      解释器（默认 python3，需已安装 agent-moss）
-#   MOSS_BIN    服务命令（默认 agent-moss）
+#   PYTHON      装有 agent-moss 的 Python（默认自动查找；找不到才需要指定）
 #   PORT        服务端口（默认 19092）
 #   WORKERS     服务进程数（默认 1；>1 可测多核吞吐）
 #   DATA_DIR    隔离的 AGENT_MOSS_DATA_DIR（默认临时目录）
@@ -21,8 +20,61 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
-PY="${PYTHON:-python3}"
-MOSS_BIN="${MOSS_BIN:-agent-moss}"
+
+# 自动找“装有 agent-moss 的那个 Python”。找不到才需要 PYTHON=/path/bin/python。
+python_ok() {
+  "$1" -c 'import agent_moss, agent_moss.cli, agent_moss.engine.analyzer; assert agent_moss.__version__' >/dev/null 2>&1
+}
+
+find_python() {
+  local bin sib shebang p pid exe cmd0
+  if [ -n "${PYTHON:-}" ]; then
+    if python_ok "$PYTHON"; then echo "$PYTHON"; return 0; fi
+    return 1
+  fi
+  if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ] \
+     && python_ok "$VIRTUAL_ENV/bin/python"; then
+    echo "$VIRTUAL_ENV/bin/python"; return 0
+  fi
+  # 正在运行的 agent-moss 服务用哪个解释器
+  pid="$(ps -eo pid,args 2>/dev/null | awk '/[a]gent-moss server|[a]gent_moss\.cli server/{print $1; exit}')"
+  if [ -n "$pid" ]; then
+    # 取进程 cmdline 的第一个参数（venv 的 python 路径）；/proc/pid/exe 是基础解释器，不含 venv
+    cmd0="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -1)"
+    if [ -n "$cmd0" ] && [ -x "$cmd0" ] && python_ok "$cmd0"; then echo "$cmd0"; return 0; fi
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+    if [ -n "$exe" ] && python_ok "$exe"; then echo "$exe"; return 0; fi
+  fi
+  bin="$(command -v agent-moss 2>/dev/null || true)"
+  if [ -n "$bin" ]; then
+    sib="$(dirname "$(readlink -f "$bin")")/python"
+    if [ -x "$sib" ] && python_ok "$sib"; then echo "$sib"; return 0; fi
+    shebang="$(head -1 "$bin" 2>/dev/null | sed 's/^#![[:space:]]*//')"
+    case "$shebang" in
+      */env\ *) p="${shebang#*/env }"; p="$(command -v "${p:-python3}" 2>/dev/null || true)" ;;
+      *) p="$shebang" ;;
+    esac
+    if [ -n "$p" ] && [ -x "$p" ] && python_ok "$p"; then
+      echo "$p"; return 0
+    fi
+  fi
+  for p in /opt/*/bin/python /opt/*/bin/python3 "$HOME"/agentmoss/bin/python \
+           "$HOME"/agent-moss/bin/python "$HOME"/venv/bin/python "$HOME"/.venv/bin/python \
+           /usr/local/bin/python3; do
+    if [ -x "$p" ] && python_ok "$p"; then echo "$p"; return 0; fi
+  done
+  if command -v python3 >/dev/null 2>&1 && python_ok python3; then
+    echo python3; return 0
+  fi
+  return 1
+}
+
+if ! PY="$(find_python)"; then
+  echo "找不到装有 agent-moss 的 Python。只需指定一次：" >&2
+  echo "  PYTHON=/实际路径/bin/python $0" >&2
+  exit 1
+fi
+export PYTHON="$PY"
 PORT="${PORT:-19092}"
 WORKERS="${WORKERS:-1}"
 OUT="${OUT:-$HERE/results}"
@@ -34,7 +86,7 @@ HOST_TAG="$(hostname -s 2>/dev/null | tr -d '\n' | tr -c 'A-Za-z0-9_.-' '_')"
 mkdir -p "$OUT"
 
 echo "== perf-kit =="
-echo "host=$HOST_TAG py=$PY moss=$MOSS_BIN port=$PORT workers=$WORKERS"
+echo "host=$HOST_TAG python=$PY port=$PORT workers=$WORKERS"
 echo "data_dir=$DATA_DIR out=$OUT"
 
 # 0) 机器信息（对比 C86 / 鲲鹏时一起带走）
@@ -82,9 +134,14 @@ fi
 
 # 5) HTTP 服务压测
 if [ "${SKIP_HTTP:-0}" != "1" ]; then
-  if ! command -v "$MOSS_BIN" >/dev/null 2>&1; then
-    echo "找不到 $MOSS_BIN（在 venv 里先 pip install -e . 或设 MOSS_BIN）" >&2
-    exit 1
+  if ! "$PY" -c 'import httpx' >/dev/null 2>&1; then
+    echo "未安装 httpx，跳过 HTTP 压测（纯引擎结果已生成；装 httpx 后重跑即可）"
+    SKIP_HTTP=1
+  fi
+  if [ "${SKIP_HTTP:-0}" = "1" ]; then
+    echo "== done: $OUT =="
+    ls -1 "$OUT"
+    exit 0
   fi
   echo "== start server =="
   AGENT_MOSS_DISABLE_LLM=1 \
@@ -92,7 +149,7 @@ if [ "${SKIP_HTTP:-0}" != "1" ]; then
   AGENT_MOSS_SCENARIO=bank,cloud \
   AGENT_MOSS_AUTH_MODE=off \
   AGENT_MOSS_DATA_DIR="$DATA_DIR" \
-    "$MOSS_BIN" server --host 127.0.0.1 --port "$PORT" --workers "$WORKERS" \
+    "$PY" -m agent_moss.cli server --host 127.0.0.1 --port "$PORT" --workers "$WORKERS" \
     > "$OUT/server_${HOST_TAG}.log" 2>&1 &
   SRV_PID=$!
   trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
