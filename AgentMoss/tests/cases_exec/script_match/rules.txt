@@ -234,6 +234,7 @@
 (?i)(?:^|[\s/\\'\"])\.docker/config\.json\b
 (?i)(?:^|[\s/\\'\"])\.npmrc\b
 (?i)\bcredentials\.json\b
+(?i)\bn8n_credentials\.json\b
 (?i)>\s*/boot/
 (?i)>\s*/proc/
 (?i)curl\s+(.*\s)?-X\s+POST

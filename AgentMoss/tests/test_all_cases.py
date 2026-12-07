@@ -557,6 +557,8 @@ class TestLayer1And2:
             ("deny-829-env-tilde.json", dict(decision="Deny", risk_level="high")),
             ("deny-830-env-dotdot.json", dict(decision="Deny", risk_level="high")),
             ("deny-831-env-exfil.json", dict(decision="Deny", risk_level="high")),
+            # 2026-12 报告：n8n/OpenClaw 下划线凭据文件名漏检（credentials.json 的 \b 边界不匹配 _ 前缀）
+            ("deny-832-n8n-credentials-json.json", dict(decision="Deny", risk_level="critical")),
             # 2026-10 安全加固：AgentMoss 自身资产的读保护（同机其他 agent 直接 cat 就能拿到）
             ("deny-260-agentmoss-auth-token-read.json", dict(decision="Deny", risk_level="critical")),
             ("deny-261-agentmoss-state-db-read.json", dict(decision="Deny", risk_level="critical")),
@@ -1561,6 +1563,7 @@ class TestLayer1And2:
             ("allow-2003-dev-random-stat.json", dict(decision="Allow", risk_level="low")),
             ("allow-2004-docker-socket-metadata.json", dict(decision="Allow", risk_level="low")),
             ("allow-2005-sensitive-metadata-ldd.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2006-n8n-credentials-example.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-scan-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-cred-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-exfil-allow.json", dict(decision="Allow", risk_level="low")),

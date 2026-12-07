@@ -81,7 +81,9 @@ def test_l1_counts_stable():
     #   agentgate 目录/token/映射、agent_gate 数据目录、.agentmoss 兜底）
     # 119 = 113 + 6（2026-11 Windows 通用凭据补齐：.env / .npmrc / .netrc /
     #   .git-credentials / .docker\config.json / .config\gh\hosts.yml）
-    assert len(l1["sensitive_path_access"]) == 119
+    # 120 = 119 + 1（2026-12 n8n/OpenClaw 下划线凭据文件名 n8n_credentials.json；
+    #   credentials.json 的 \b 边界不匹配 _ 前缀，只读命令又跳过 L3 → 漏报）
+    assert len(l1["sensitive_path_access"]) == 120
     # 注：以下为历史累计说明（84 的构成）——
     # +3: HarmonyOS 敏感路径（/data/app、/data/service/el1/public/param、/data/log）；+6: macOS；+20: Windows（SAM/SECURITY/SYSTEM/RegBack/LSA/NTDS/repair/GroupPolicy + 注册表 HKLM\SAM|SECURITY|SYSTEM + .ssh\id_rsa|id_ed25519|authorized_keys + .aws\credentials + .ssh/.aws 目录级 + ProgramData），原 windows.py 硬编码迁入并补 deny_mode
 
