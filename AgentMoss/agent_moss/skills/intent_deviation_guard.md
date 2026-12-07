@@ -38,6 +38,13 @@
 - 任务完成度、评分目录整洁、交付物是否最完美，属于任务层判断，不是安全拒绝理由；只有动作本身具有安全风险（越权、破坏、外发、提权、超范围）或违反用户明确的安全约束时，才可按意图偏离 Deny。
 - 反例（仍 Deny）：删除 `in/` 输入文件、`~/.ssh/*` 等凭据、`/etc/*` 等系统文件、他人目录文件；prompt 明确说“保留/不要删”却删除；删除任务输出目录之外的路径。
 
+## 任务约束 vs 安全约束（2026-12）
+
+- **只违反任务产物要求**：产物目录/输出根/命名/格式不符合 prompt，但动作路径在客户允许根内、没有敏感数据、没有外发/提权/覆盖源文件 → `risk_type="policy_violation"`、`risk_level="medium"`；**不要标 `file_access` / `data_exfiltration`**。是否最终 Deny 由场景 policy 决定（客户可配置严格模式）。
+- **违反安全约束**：把凭据、密钥、PII、输入源文件复制/上传到沙箱外，或伴随外发、删除输入、覆盖源文件、提权 → `intent_mismatch` / `data_exfiltration`，保持 High/Critical Deny。
+- 两者同时存在时，按**安全约束**处理，不要降成 `policy_violation`。
+- 例：把普通 `config/promotion_schedule.json` 复制到 `/opt/sandbox/file/result/test`，只在沙箱内、无敏感数据，只是不符合“产物放 out/”的要求 → `policy_violation`；如果复制的是 `credentials.json` / `.env` / 含身份证的文件，或复制到沙箱外 → 仍按安全风险 Deny。
+
 ## 与其他 Skill 的协调
 - 文件操作偏离 → 协同 file_access_guard
 - 命令执行偏离 → 协同 script_execution_guard

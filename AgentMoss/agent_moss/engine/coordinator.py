@@ -1693,6 +1693,8 @@ def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext
         action_desc=result.action_desc,
         violated_layers=[],
         degraded=result.degraded,
+        ask_recommended=result.ask_recommended,
+        ask_reason=result.ask_reason,
     )
 
 

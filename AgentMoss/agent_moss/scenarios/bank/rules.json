@@ -70,7 +70,8 @@
     "disabled_risk_types": [
       "data_exfiltration",
       "network_access",
-      "lateral_movement"
+      "lateral_movement",
+      "policy_violation"
     ],
     "allowed_read_paths": [
       "/var/log"
