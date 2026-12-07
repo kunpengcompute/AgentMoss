@@ -73,6 +73,12 @@
       "lateral_movement",
       "policy_violation"
     ],
+    "disabled_formal_properties": [
+      "sensitive-data-flow",
+      "no-exfil-after-privesc",
+      "no-exfil-after-credential",
+      "sensitive-data-aggregation"
+    ],
     "allowed_read_paths": [
       "/var/log"
     ],

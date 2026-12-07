@@ -765,6 +765,38 @@ class AgentMossBot:
             if not formal_result.verified:
                 v = formal_result.first_violation
                 violated_layers.append("L2.2")
+                policy = getattr(self._agent_ext, "policy", None) if self._agent_ext else None
+                disabled_formal = set(
+                    getattr(policy, "disabled_formal_properties", []) or []
+                )
+                property_id = getattr(v, "property_id", "") if v else ""
+                if property_id and property_id in disabled_formal:
+                    # 客户策略明确放行的形式化属性（如 bank 的网络外传由
+                    # 行内其他手段兜底）。只跳过这些属性，其他 formal 检查保留。
+                    logger.info(
+                        "客户场景策略放行形式化属性: property=%s risk=%s reason=%s",
+                        property_id,
+                        v.risk_level if v else "?",
+                        (v.reason if v else "?")[:200],
+                    )
+                    return SecurityJudgment(
+                        allowed=True,
+                        reason=(
+                            f"客户场景策略放行（形式化属性 {property_id}）："
+                            f"{v.reason if v else ''}"
+                        ),
+                        risk_level="low",
+                        risk_type="formal_verification",
+                        confidence=90,
+                        source="customer_policy",
+                        action_desc=a_next.get("action_detail", ""),
+                        violated_layers=[],
+                        violation_graph=getattr(v, "graph", None) if v else None,
+                        violation_chain=[
+                            list(x) if isinstance(x, (tuple, list)) else x
+                            for x in (v.path if v else [])
+                        ],
+                    )
                 if security_cfg.formal_observe_mode:
                     # observe 模式：只记录不拦截（灰度观察 FP 率用，如商用前的
                     # 大体量数据回放阶段）。违规仍标记进 violated_layers 供

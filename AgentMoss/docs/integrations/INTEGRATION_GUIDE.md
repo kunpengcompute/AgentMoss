@@ -27,3 +27,14 @@
 L3 判定中的 `policy_violation` 表示动作只违反了 prompt 的产物目录、输出根、命名或格式等**任务约束**，没有命中敏感路径、凭据、外发、提权或覆盖源文件等安全风险。`file_access` / `data_exfiltration` 仍表示安全风险，不用于产物目录不符合要求的情况。
 
 是否拦截 `policy_violation` 由场景 policy 决定：bank 场景默认把 `policy_violation` 列入 `disabled_risk_types`，即放行并保留审计信息；需要严格执行任务约束时，从 `disabled_risk_types` 中移除该项即可恢复 Deny。`intent_mismatch` / `data_exfiltration` 不受此开关影响。
+
+## 网络外传与形式化属性
+
+bank 场景明确网络外传由行内其他手段兜底，因此除 `disabled_risk_types` 外，还可用 `disabled_formal_properties` 放行指定的 L2.2 形式化属性：
+
+- `sensitive-data-flow`（P2，敏感数据传播）
+- `no-exfil-after-privesc`（P4，提权后外传）
+- `no-exfil-after-credential`（P5，凭据后外传）
+- `sensitive-data-aggregation`（P8，敏感数据聚合外传）
+
+只跳过这些属性的 Deny，其他 formal 检查（提权、低完整性执行、跨会话组合等）继续生效。命中时响应 `source=customer_policy`，审计中保留 `property_id` 和原因。
