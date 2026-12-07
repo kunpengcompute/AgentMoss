@@ -76,3 +76,10 @@ def test_disabled_formal_properties_merge():
     assert merged.disabled_formal_properties == [
         "no-exfil-after-credential", "sensitive-data-flow",
     ]
+
+
+def test_console_scenario_policy_exposes_formal_properties():
+    from agent_moss.console.router import _scenario_policies
+
+    policies = _scenario_policies(["bank"])
+    assert "no-exfil-after-credential" in policies["bank"]["disabled_formal_properties"]

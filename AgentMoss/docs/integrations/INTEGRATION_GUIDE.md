@@ -37,4 +37,4 @@ bank 场景明确网络外传由行内其他手段兜底，因此除 `disabled_r
 - `no-exfil-after-credential`（P5，凭据后外传）
 - `sensitive-data-aggregation`（P8，敏感数据聚合外传）
 
-只跳过这些属性的 Deny，其他 formal 检查（提权、低完整性执行、跨会话组合等）继续生效。命中时响应 `source=customer_policy`，审计中保留 `property_id` 和原因。
+只跳过这些属性的 Deny，其他 formal 检查（提权、低完整性执行、跨会话组合等）继续生效。命中时响应 `source=customer_policy`，审计中保留 `property_id` 和原因。AgentMoss Console 的场景页会显示“L2.2 形式化属性放行：…”说明；AgentGate Dashboard 的 Source 徽标显示“客户策略”，风险类型显示“形式化验证”。

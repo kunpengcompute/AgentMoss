@@ -897,6 +897,7 @@ const I18N = {
   cwd: ['CWD', '工作目录'],
   srcWhitelist: ['Whitelist', '白名单'],
   srcPolicy: ['Policy', '客户策略'],
+  formalVerification: ['Formal Verification', '形式化验证'],
   srcDisabled: ['L3 off', 'L3已关'],
   srcDegraded: ['Degraded', '降级'],
   degradedBadge: ['Degraded', '降级'],
@@ -956,6 +957,10 @@ function _setI18nText(el, text) {
 function riskLabel(level) {
   const map = { low: 'riskLow', medium: 'riskMedium', high: 'riskHigh', critical: 'riskCritical' };
   return map[level] ? tr(map[level]) : level;
+}
+
+function riskTypeLabel(type) {
+  return type === 'formal_verification' ? tr('formalVerification') : type;
 }
 
 function chainRole(key) {
@@ -1741,7 +1746,7 @@ function openChainModal(row) {
     meta.push('<span class="ag-modal-property">' + escapeHtml(tr('violationProperty')) + '：' + escapeHtml(g.property_short || '') + ' · ' + escapeHtml(g.property_id || '') + (pname ? '（' + escapeHtml(pname) + '）' : '') + '</span>');
   }
   if (row.risk_level) meta.push('<span>' + escapeHtml(tr('riskLabel')) + '：' + escapeHtml(riskLabel(row.risk_level)) + '</span>');
-  if (row.risk_type) meta.push('<span>' + escapeHtml(tr('typeLabel')) + '：' + escapeHtml(row.risk_type) + '</span>');
+  if (row.risk_type) meta.push('<span>' + escapeHtml(tr('typeLabel')) + '：' + escapeHtml(riskTypeLabel(row.risk_type)) + '</span>');
   var layers = row.violated_layers;
   if (typeof layers === 'string') { try { layers = JSON.parse(layers); } catch (e) { layers = []; } }
   if (Array.isArray(layers) && layers.length) meta.push('<span>' + escapeHtml(tr('layersLabel')) + '：' + escapeHtml(layers.join(', ')) + '</span>');
@@ -2107,7 +2112,7 @@ function openDetailModal(row) {
   sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailTitle')) + '</h4><div class="detail-kv">'
     + _detailKv(tr('decision'), d.decision)
     + _detailKv(tr('riskLabel'), d.risk_level)
-    + _detailKv(tr('typeLabel'), d.risk_type)
+    + _detailKv(tr('typeLabel'), riskTypeLabel(d.risk_type))
     + _detailKv(tr('detailSource'), d.source)
     + _detailKv(tr('detailConfidence'), d.confidence)
     + _detailKv(tr('layersLabel'), d.violated_layers)
