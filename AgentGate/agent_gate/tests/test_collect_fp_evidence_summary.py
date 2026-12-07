@@ -138,3 +138,16 @@ def test_print_summary_mentions_scope_and_l3(tmp_path: Path, capsys):
     assert "无层信息 1 条（20.0%）" in out
     assert "L3 实际调用: 5 条" in out
     assert "不受 --max-denials 导出上限影响" in out
+
+    summary["export"] = {
+        "denials_hot_exported": 10,
+        "denials_available": 1338,
+        "denials_archive_exported": 0,
+        "denials_capped": True,
+        "max_denials": 10,
+    }
+    collector.print_summary(summary)
+    capped_out = capsys.readouterr().out
+    assert "导出不完整" in capped_out
+    assert "10 / 1338 条" in capped_out
+    assert "--max-denials 0" in capped_out

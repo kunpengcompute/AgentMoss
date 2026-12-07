@@ -791,6 +791,13 @@ def print_summary(summary: dict) -> None:
     else:
         print("L3 调用情况: 当前库没有 moss_response 字段，无法从静态记录判断")
 
+    export = summary.get("export") or {}
+    if export.get("denials_capped"):
+        print(
+            f"⚠️ 导出不完整: 热库 Deny 只导出了 {export.get('denials_hot_exported', 0)} / "
+            f"{export.get('denials_available', 0)} 条（--max-denials {export.get('max_denials')} 限制）。"
+            "本包只适合抽样查看，不能用于全量误报分析；全量请加 --max-denials 0。"
+        )
     print("说明: 以上统计基于过滤范围内热库 tool_calls 的全部记录，不受 --max-denials 导出上限影响。")
     if summary.get("archive_included"):
         print("说明: 摘要统计的是热库 tool_calls；--include-archive 导出的归档记录未计入。")
@@ -1396,6 +1403,14 @@ def main() -> int:
     con.close()
 
     all_denials = denials + archive_denials
+    if isinstance(summary, dict) and not summary.get("error"):
+        summary["export"] = {
+            "denials_hot_exported": len(denials),
+            "denials_available": int(total_deny),
+            "denials_archive_exported": len(archive_denials),
+            "denials_capped": bool(args.max_denials > 0 and total_deny > args.max_denials),
+            "max_denials": args.max_denials,
+        }
     # 写文件
     def write_jsonl(name: str, rows: list[dict]) -> None:
         with (work / name).open("w", encoding="utf-8") as f:
