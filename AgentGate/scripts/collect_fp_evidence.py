@@ -11,6 +11,7 @@
 - 只读打开 SQLite（`mode=ro` + 单个读事务），不写库、不需要停服务；
 - 自动找 DB / 规则 / sessionlog；找不到时给出明确参数；
 - 默认只导最近 30 天、最多 5000 条 Deny、单条明细 64KB，避免包过大；
+- 采集结束打印时间范围 / Allow·Deny 数量 / Deny 分层 / 平均耗时 / L3 调用情况；
 - 输出 manifest / 版本 / sha256，便于核对。
 
 用法（在 AgentGate 机器上）：
@@ -45,7 +46,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCRIPT_VERSION = "1.0"
+SCRIPT_VERSION = "1.1"
 BANK_NOTE = """\
 bank 场景的关键约束（来自 scenarios/bank/rules.json，包内已带快照）：
 - 只允许写/删/改 /home/sandbox、/opt/sandbox、/tmp；
@@ -510,6 +511,275 @@ def json_load(value, default):
         return default
 
 
+# L3 实际调用（拿到了模型结果或调用失败）的结局；not_reached / skipped /
+# circuit_open 表示没有真正发起 LLM 请求。
+L3_CALLED_OUTCOMES = frozenset({
+    "ok", "reasoning_fallback", "fail_open", "fail_closed", "failed_but_blocked",
+})
+L3_NOT_CALLED_OUTCOMES = frozenset({"not_reached", "skipped", "circuit_open"})
+
+
+def _layer_family(layer) -> str:
+    """把 L1.1 / L2.2-stateful / brain_L1 归并成 L1/L2/L3；未知返回空串。"""
+    text = str(layer or "").strip()
+    if text == "brain_L1" or text.startswith("L1"):
+        return "L1"
+    if text == "brain_L2" or text.startswith("L2"):
+        return "L2"
+    if text.startswith("L3"):
+        return "L3"
+    return ""
+
+
+def _fmt_ms(value) -> str:
+    if value is None:
+        return "—"
+    return f"{float(value):.1f} ms"
+
+
+def build_summary(con: sqlite3.Connection, tc_cols: set[str],
+                  scope_where: list[str], scope_params: list,
+                  since: str, until: str) -> dict:
+    """按当前时间范围统计全部记录（不受 --max-denials 导出上限影响）。
+
+    只用 tool_calls 的轻量列：decision / violated_layers / analysis_duration_ms /
+    moss_response / called_at；不读取 action_detail，避免大包再进内存。
+    """
+    scope_sql = " AND ".join(scope_where) if scope_where else "1=1"
+    params = list(scope_params)
+    duration_expr = "tc.analysis_duration_ms" if "analysis_duration_ms" in tc_cols else "NULL"
+
+    total = int(con.execute(
+        f"SELECT COUNT(*) FROM tool_calls tc WHERE {scope_sql}", params
+    ).fetchone()[0] or 0)
+    first_called = last_called = ""
+    if "called_at" in tc_cols:
+        row = con.execute(
+            f"SELECT MIN(tc.called_at), MAX(tc.called_at) FROM tool_calls tc WHERE {scope_sql}",
+            params,
+        ).fetchone()
+        first_called = str(row[0] or "")
+        last_called = str(row[1] or "")
+
+    decision_counts: dict[str, int] = {}
+    avg_by_decision: dict[str, float | None] = {}
+    for r in con.execute(
+        f"SELECT COALESCE(tc.decision, '') AS decision, COUNT(*) AS n, "
+        f"AVG({duration_expr}) AS avg_ms FROM tool_calls tc WHERE {scope_sql} "
+        "GROUP BY decision",
+        params,
+    ).fetchall():
+        key = str(r["decision"] or "unknown")
+        decision_counts[key] = int(r["n"] or 0)
+        avg_by_decision[key] = None if r["avg_ms"] is None else round(float(r["avg_ms"]), 1)
+
+    avg_all = con.execute(
+        f"SELECT AVG({duration_expr}) FROM tool_calls tc WHERE {scope_sql}", params
+    ).fetchone()[0]
+    avg_all = None if avg_all is None else round(float(avg_all), 1)
+
+    # Deny 分层：同一条可能命中多层，所以 L1+L2+L3 可能大于 Deny 总数。
+    layers_expr = "COALESCE(tc.violated_layers, '[]')" if "violated_layers" in tc_cols else "'[]'"
+    layer_counts = {"L1": 0, "L2": 0, "L3": 0}
+    multi_layer = 0
+    no_layer = 0
+    for r in con.execute(
+        f"SELECT {layers_expr} AS layers FROM tool_calls tc "
+        f"WHERE {scope_sql} AND tc.decision = 'Deny'",
+        params,
+    ):
+        layers = json_load(r["layers"], [])
+        if not isinstance(layers, list):
+            layers = []
+        families = {_layer_family(x) for x in layers if _layer_family(x)}
+        if not families:
+            no_layer += 1
+            continue
+        for family in families:
+            layer_counts[family] += 1
+        if len(families) >= 2:
+            multi_layer += 1
+
+    # L3：优先用 SQLite JSON1 抽 l3_outcome；不可用时退回逐行解析。
+    l3_rows: list[tuple[str, int, float | None]] = []
+    l3_available = "moss_response" in tc_cols
+    if l3_available:
+        try:
+            l3_expr = (
+                "CASE WHEN json_valid(tc.moss_response) "
+                "THEN NULLIF(json_extract(tc.moss_response, '$.l3_outcome'), '') END"
+            )
+            l3_rows = [
+                (
+                    str(r["outcome"] or "").strip(),
+                    int(r["n"] or 0),
+                    None if r["avg_ms"] is None else float(r["avg_ms"]),
+                )
+                for r in con.execute(
+                    f"SELECT {l3_expr} AS outcome, COUNT(*) AS n, "
+                    f"AVG({duration_expr}) AS avg_ms FROM tool_calls tc "
+                    f"WHERE {scope_sql} GROUP BY outcome",
+                    params,
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            # 老版本 SQLite 没编 JSON1：逐行解析，避免整个摘要直接失败。
+            agg: dict[str, list] = {}
+            for r in con.execute(
+                f"SELECT tc.moss_response AS moss, {duration_expr} AS dur "
+                f"FROM tool_calls tc WHERE {scope_sql}",
+                params,
+            ):
+                moss = json_load(r["moss"], {})
+                outcome = ""
+                if isinstance(moss, dict):
+                    outcome = str(moss.get("l3_outcome") or "").strip()
+                item = agg.setdefault(outcome, [0, 0.0, 0])
+                item[0] += 1
+                if r["dur"] is not None:
+                    item[1] += float(r["dur"])
+                    item[2] += 1
+            l3_rows = [
+                (k, n, None if dur_n == 0 else dur_sum / dur_n)
+                for k, (n, dur_sum, dur_n) in agg.items()
+            ]
+    else:
+        # 老库没有 moss_response：只能全部标成“未知”。
+        l3_rows = [("", total, avg_all)]
+
+    bucket_counts = {"called": 0, "not_called": 0, "unknown": 0}
+    bucket_sum = {"called": 0.0, "not_called": 0.0, "unknown": 0.0}
+    bucket_dur_n = {"called": 0, "not_called": 0, "unknown": 0}
+    outcomes: dict[str, dict] = {}
+    for outcome, n, avg_ms in l3_rows:
+        if n <= 0:
+            continue
+        key = outcome or ""
+        if key in L3_CALLED_OUTCOMES:
+            bucket = "called"
+        elif key in L3_NOT_CALLED_OUTCOMES:
+            bucket = "not_called"
+        else:
+            bucket = "unknown"
+        bucket_counts[bucket] += n
+        if avg_ms is not None:
+            bucket_sum[bucket] += avg_ms * n
+            bucket_dur_n[bucket] += n
+        outcomes[key] = {
+            "count": n,
+            "avg_ms": None if avg_ms is None else round(avg_ms, 1),
+        }
+
+    l3 = {
+        "available": l3_available,
+        "called": {
+            "count": bucket_counts["called"],
+            "avg_ms": round(bucket_sum["called"] / bucket_dur_n["called"], 1)
+            if bucket_dur_n["called"] else None,
+        },
+        "not_called": {
+            "count": bucket_counts["not_called"],
+            "avg_ms": round(bucket_sum["not_called"] / bucket_dur_n["not_called"], 1)
+            if bucket_dur_n["not_called"] else None,
+        },
+        "unknown": {
+            "count": bucket_counts["unknown"],
+            "avg_ms": round(bucket_sum["unknown"] / bucket_dur_n["unknown"], 1)
+            if bucket_dur_n["unknown"] else None,
+        },
+        "outcomes": dict(sorted(outcomes.items(), key=lambda kv: (-kv[1]["count"], kv[0]))),
+    }
+
+    return {
+        "time_range": {
+            "since": since,
+            "until": until,
+            "first_called_at": first_called,
+            "last_called_at": last_called,
+        },
+        "total": total,
+        "decision_counts": decision_counts,
+        "avg_duration_ms": {
+            "all": avg_all,
+            "by_decision": avg_by_decision,
+            "available": "analysis_duration_ms" in tc_cols,
+        },
+        "deny_layers": {
+            **layer_counts,
+            "multi_layer": multi_layer,
+            "no_layer": no_layer,
+        },
+        "l3": l3,
+    }
+
+
+def print_summary(summary: dict) -> None:
+    """把概况打印到 stdout；和导出文件一样，不受 --quiet 影响。"""
+    if summary.get("error"):
+        eprint(f"统计摘要生成失败: {summary['error']}")
+        return
+    print("\n=== 采集范围概览 ===")
+    tr = summary.get("time_range") or {}
+    print(f"时间范围: {tr.get('since') or '不限'} ~ {tr.get('until') or '现在'}")
+    if tr.get("first_called_at") or tr.get("last_called_at"):
+        print(f"实际数据: {tr.get('first_called_at') or '—'} ~ {tr.get('last_called_at') or '—'}")
+
+    total = int(summary.get("total") or 0)
+    if total == 0:
+        print("记录总数: 0 条（范围内没有记录）")
+        return
+
+    decisions = summary.get("decision_counts") or {}
+    allow = int(decisions.get("Allow", 0))
+    deny = int(decisions.get("Deny", 0))
+    other = total - allow - deny
+    other_text = f" / 其他 {other}" if other else ""
+    print(f"记录总数: {total} 条（Allow {allow} / Deny {deny}{other_text}）")
+
+    layers = summary.get("deny_layers") or {}
+    print(
+        f"Deny 分层: L1 {layers.get('L1', 0)} 条 / L2 {layers.get('L2', 0)} 条 / "
+        f"L3 {layers.get('L3', 0)} 条；多层级 {layers.get('multi_layer', 0)} 条；"
+        f"无层信息 {layers.get('no_layer', 0)} 条"
+    )
+
+    avg = summary.get("avg_duration_ms") or {}
+    if avg.get("available"):
+        by_decision = avg.get("by_decision") or {}
+        print(
+            f"平均耗时: 全部 {_fmt_ms(avg.get('all'))}；"
+            f"Allow {_fmt_ms(by_decision.get('Allow'))}；"
+            f"Deny {_fmt_ms(by_decision.get('Deny'))}"
+        )
+    else:
+        print("平均耗时: 当前库没有 analysis_duration_ms 字段")
+
+    l3 = summary.get("l3") or {}
+    if l3.get("available"):
+        called = l3.get("called") or {}
+        not_called = l3.get("not_called") or {}
+        unknown = l3.get("unknown") or {}
+        print(
+            f"L3 实际调用: {called.get('count', 0)} 条，平均 {_fmt_ms(called.get('avg_ms'))}；"
+            f"未实际调用: {not_called.get('count', 0)} 条，平均 {_fmt_ms(not_called.get('avg_ms'))}；"
+            f"未知（旧记录/无 l3_outcome）: {unknown.get('count', 0)} 条，"
+            f"平均 {_fmt_ms(unknown.get('avg_ms'))}"
+        )
+        outcomes = l3.get("outcomes") or {}
+        if outcomes:
+            parts = [
+                f"{key or '未知'} {value.get('count', 0)}"
+                for key, value in list(outcomes.items())[:8]
+            ]
+            print(f"L3 结局分布: {' / '.join(parts)}")
+    else:
+        print("L3 调用情况: 当前库没有 moss_response 字段，无法从静态记录判断")
+
+    print("说明: 以上统计基于时间范围内全部记录，不受 --max-denials 导出上限影响。")
+    if summary.get("archive_included"):
+        print("说明: 摘要统计的是热库 tool_calls；--include-archive 导出的归档记录未计入。")
+
+
 def build_select(tc_cols: set[str], sess_cols: set[str], agent_cols: set[str],
                  with_sessions: bool, with_agents: bool) -> str:
     def tc(name, fallback="''"):
@@ -752,7 +1022,8 @@ def write_start_here(path: Path) -> None:
     path.write_text("""# 从这里开始
 
 1. 读 `analyze_prompt.md`：里面有判定口径、输入字段、银行场景约束。
-2. 读 `manifest.json`：确认分析范围、是否截断/降级。
+2. 读 `manifest.json`：确认分析范围、是否截断/降级；`summary` 里有时间范围、
+   Allow/Deny 数量、Deny 分层、平均耗时和 L3 调用概况。
 3. 按 `session_id` 分批分析 `denials.jsonl`，每批不超过 200 条；每条带上同 session 的
    `context.jsonl` 和 `prompts.jsonl`。
 4. 按 `report_template.md` 生成 **`FP_REPORT.md`**（中文，按 layer/rule 分组，可直接据此改代码）。
@@ -971,14 +1242,16 @@ def main() -> int:
     with_agents = with_sessions and bool(agent_cols)
     select_base = build_select(tc_cols, sess_cols, agent_cols, with_sessions, with_agents)
 
-    where = ["tc.decision = 'Deny'"]
-    params: list = []
+    scope_where: list[str] = []
+    scope_params: list = []
     if since:
-        where.append("tc.called_at >= ?")
-        params.append(since)
+        scope_where.append("tc.called_at >= ?")
+        scope_params.append(since)
     if until:
-        where.append("tc.called_at <= ?")
-        params.append(until)
+        scope_where.append("tc.called_at <= ?")
+        scope_params.append(until)
+    where = ["tc.decision = 'Deny'", *scope_where]
+    params = list(scope_params)
     where_sql = " AND ".join(where)
     count_joins = " LEFT JOIN sessions s ON s.id = tc.session_id" if with_sessions else ""
     total_deny = con.execute(
@@ -1091,6 +1364,13 @@ def main() -> int:
             except OSError:
                 continue
 
+    # 概况统计必须在关库前做；不受 --max-denials 影响，统计的是时间范围内全部记录。
+    try:
+        summary = build_summary(con, tc_cols, scope_where, scope_params, since, until)
+        summary["archive_included"] = bool(args.include_archive)
+    except Exception as exc:  # noqa: BLE001 - 统计失败不能让整个证据包失败
+        summary = {"error": f"{type(exc).__name__}: {exc}"}
+
     con.rollback()
     con.close()
 
@@ -1146,6 +1426,7 @@ def main() -> int:
         "sessionlog_max_mb": args.sessionlog_max_mb,
         "sessionlogs_skipped": sessionlogs_skipped,
         "include_archive": bool(args.include_archive),
+        "summary": summary,
     }
     (work / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1168,6 +1449,7 @@ def main() -> int:
     print(f"Deny: {len(all_denials)} 条（热库 {len(denials)}，归档 {len(archive_denials)}）；"
           f"上下文 {len(context)} 条；prompt {len(prompts)} 条；规则 {len(copied_rules)} 个")
     print(f"截断: {truncated} 条；降级记录: {degraded} 条")
+    print_summary(summary)
     if args.max_denials > 0 and total_deny > args.max_denials:
         print(f"注意：时间范围内共有 {total_deny} 条 Deny，本次只导出前 {args.max_denials} 条；"
               f"要全量请加 --max-denials 0", file=sys.stderr)
