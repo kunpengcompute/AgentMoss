@@ -132,7 +132,9 @@ def test_print_summary_mentions_scope_and_l3(tmp_path: Path, capsys):
 
     collector.print_summary(summary)
     out = capsys.readouterr().out
-    assert "记录总数: 10 条（Allow 5 / Deny 5）" in out
-    assert "Deny 分层: L1 1 条 / L2 2 条 / L3 2 条" in out
+    assert "记录总数: 10 条（Allow 5（50.0%）/ Deny 5（50.0%））" in out
+    assert "Deny 分层: L1 1 条（20.0%）/ L2 2 条（40.0%）/ L3 2 条（40.0%）" in out
+    assert "多层级 1 条（20.0%）" in out
+    assert "无层信息 1 条（20.0%）" in out
     assert "L3 实际调用: 5 条" in out
     assert "不受 --max-denials 导出上限影响" in out

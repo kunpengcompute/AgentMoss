@@ -537,6 +537,12 @@ def _fmt_ms(value) -> str:
     return f"{float(value):.1f} ms"
 
 
+def _fmt_pct(part: int, whole: int) -> str:
+    if whole <= 0:
+        return "—"
+    return f"{part / whole * 100:.1f}%"
+
+
 def build_summary(con: sqlite3.Connection, tc_cols: set[str],
                   scope_where: list[str], scope_params: list,
                   since: str, until: str) -> dict:
@@ -736,15 +742,22 @@ def print_summary(summary: dict) -> None:
     allow = int(decisions.get("Allow", 0))
     deny = int(decisions.get("Deny", 0))
     other = total - allow - deny
-    other_text = f" / 其他 {other}" if other else ""
-    print(f"记录总数: {total} 条（Allow {allow} / Deny {deny}{other_text}）")
+    other_text = f" / 其他 {other}（{_fmt_pct(other, total)}）" if other else ""
+    print(
+        f"记录总数: {total} 条（Allow {allow}（{_fmt_pct(allow, total)}）/ "
+        f"Deny {deny}（{_fmt_pct(deny, total)}）{other_text}）"
+    )
 
     layers = summary.get("deny_layers") or {}
+    l1, l2, l3 = (int(layers.get(k, 0)) for k in ("L1", "L2", "L3"))
+    multi = int(layers.get("multi_layer", 0))
+    no_layer = int(layers.get("no_layer", 0))
     print(
-        f"Deny 分层: L1 {layers.get('L1', 0)} 条 / L2 {layers.get('L2', 0)} 条 / "
-        f"L3 {layers.get('L3', 0)} 条；多层级 {layers.get('multi_layer', 0)} 条；"
-        f"无层信息 {layers.get('no_layer', 0)} 条"
+        f"Deny 分层: L1 {l1} 条（{_fmt_pct(l1, deny)}）/ L2 {l2} 条（{_fmt_pct(l2, deny)}）/ "
+        f"L3 {l3} 条（{_fmt_pct(l3, deny)}）；多层级 {multi} 条（{_fmt_pct(multi, deny)}）；"
+        f"无层信息 {no_layer} 条（{_fmt_pct(no_layer, deny)}）"
     )
+    print("  百分比说明: 分层百分比以 Deny 总数为分母；同一条可命中多层，L1+L2+L3 相加可能超过 100%。")
 
     avg = summary.get("avg_duration_ms") or {}
     if avg.get("available"):
