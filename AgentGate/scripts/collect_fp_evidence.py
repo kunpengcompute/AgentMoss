@@ -720,9 +720,12 @@ def print_summary(summary: dict) -> None:
         return
     print("\n=== 采集范围概览 ===")
     tr = summary.get("time_range") or {}
-    print(f"时间范围: {tr.get('since') or '不限'} ~ {tr.get('until') or '现在'}")
+    print(f"过滤范围（--since/--until）: {tr.get('since') or '不限'} ~ {tr.get('until') or '现在'}")
     if tr.get("first_called_at") or tr.get("last_called_at"):
-        print(f"实际数据: {tr.get('first_called_at') or '—'} ~ {tr.get('last_called_at') or '—'}")
+        print(
+            f"实际数据（热库 MIN/MAX called_at）: "
+            f"{tr.get('first_called_at') or '—'} ~ {tr.get('last_called_at') or '—'}"
+        )
 
     total = int(summary.get("total") or 0)
     if total == 0:
@@ -775,9 +778,11 @@ def print_summary(summary: dict) -> None:
     else:
         print("L3 调用情况: 当前库没有 moss_response 字段，无法从静态记录判断")
 
-    print("说明: 以上统计基于时间范围内全部记录，不受 --max-denials 导出上限影响。")
+    print("说明: 以上统计基于过滤范围内热库 tool_calls 的全部记录，不受 --max-denials 导出上限影响。")
     if summary.get("archive_included"):
         print("说明: 摘要统计的是热库 tool_calls；--include-archive 导出的归档记录未计入。")
+    elif summary.get("archive_available"):
+        print("说明: 检测到 archive 归档；摘要只统计热库，旧归档未计入。")
 
 
 def build_select(tc_cols: set[str], sess_cols: set[str], agent_cols: set[str],
@@ -1368,6 +1373,9 @@ def main() -> int:
     try:
         summary = build_summary(con, tc_cols, scope_where, scope_params, since, until)
         summary["archive_included"] = bool(args.include_archive)
+        summary["archive_available"] = any(
+            (db_path.parent / "archive").glob("tool_calls-*.jsonl.gz")
+        )
     except Exception as exc:  # noqa: BLE001 - 统计失败不能让整个证据包失败
         summary = {"error": f"{type(exc).__name__}: {exc}"}
 
