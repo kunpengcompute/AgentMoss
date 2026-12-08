@@ -773,6 +773,128 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def print_console_report(report: dict) -> None:
+    """终端摘要：分块、短行、带结论，避免一整屏长句。"""
+    db = report.get("db_stats") or {}
+    dur = db.get("duration") or {}
+    l3 = db.get("l3_summary") or {}
+    health = report.get("health_samples") or []
+    log = report.get("log") or {}
+    config = report.get("config") or {}
+    total = int(db.get("total") or 0)
+    decisions = db.get("decisions") or {}
+    allow = int(decisions.get("Allow", 0))
+    deny = int(decisions.get("Deny", 0))
+    print("=" * 68)
+    print(" AgentMoss 性能体检")
+    print("=" * 68)
+    print(f" 报告文件 : {report.get('report_path') or '—'}")
+    print(f" 数据库   : {db.get('db') or report.get('db_path') or '未找到'}")
+    print(f" 统计范围 : {report.get('since') or '全部'}")
+    print(f" 记录总数 : {total:,} 条（Allow {allow:,} / Deny {deny:,}）")
+    print()
+    print("[耗时]")
+    if total:
+        print(
+            f"  平均 {fmt_ms(dur.get('avg_ms'))} | P50 {fmt_ms(dur.get('p50_ms'))} | "
+            f"P95 {fmt_ms(dur.get('p95_ms'))} | P99 {fmt_ms(dur.get('p99_ms'))} | "
+            f"最大 {fmt_ms(dur.get('max_ms'))}"
+        )
+        print(
+            f"  >1s {dur.get('over_1s', 0):,} 条 | >5s {dur.get('over_5s', 0):,} 条 | "
+            f">30s {dur.get('over_30s', 0):,} 条 | >300s {dur.get('over_300s', 0):,} 条"
+        )
+        print("  说明：P50/P95/P99 表示 50%/95%/99% 的请求不超过该耗时；P95 高说明少数慢请求拖尾")
+    else:
+        print("  时间范围内没有数据")
+    print()
+    print("[L3 调用]")
+    called = int(l3.get("called") or 0)
+    not_called = int(l3.get("not_called") or 0)
+    unknown = int(l3.get("unknown") or 0)
+    print(
+        f"  实际调用 {called:,} 条（{pct(called,total)}） | "
+        f"未实际调用 {not_called:,} 条（{pct(not_called,total)}） | "
+        f"未知 {unknown:,} 条（{pct(unknown,total)}）"
+    )
+    if called and total and called / total >= 0.5:
+        print("  → L3 是主要耗时候选")
+    elif not_called and total and not_called / total >= 0.5:
+        print("  → L3 不是主要耗时来源")
+    else:
+        print("  → L3 数据不足，不能判断占比")
+    print()
+    print("[排队]")
+    queues = [float(s["executor_queue"]) for s in health if s.get("executor_queue") is not None]
+    if queues:
+        qmax = max(queues)
+        qavg = statistics.mean(queues)
+        print(f"  health 采样 {len(queues)} 次 | executor_queue 最大 {qmax:.0f} | 平均 {qavg:.1f}")
+        if qmax > 0:
+            print("  → 观察到线程池排队，优先增加 AGENT_MOSS_EXECUTOR_WORKERS")
+        else:
+            print("  → 本次采样未观察到排队；高峰时请把 --sample-seconds 调大后重跑")
+    else:
+        print("  health 采样不可用，无法判断排队；请确认 AgentMoss health 端口可访问")
+    if log.get("slow_lines"):
+        print(
+            f"  慢请求日志 {log.get('slow_lines')} 条 | 排队均值 {fmt_ms(log.get('avg_queue_ms'))} | "
+            f"计算均值 {fmt_ms(log.get('avg_work_ms'))}"
+        )
+    elif not log.get("path"):
+        print("  AgentMoss 日志未找到，无法拆分排队/计算")
+    print()
+    formal = db.get("formal_comparison") or {}
+    print("[形式化 L2.2]")
+    if formal.get("formal_count"):
+        f_p95 = formal.get("formal_p95_ms")
+        n_p95 = formal.get("non_formal_p95_ms")
+        print(
+            f"  命中 {formal.get('formal_count'):,} 条 | 形式化 P95 {fmt_ms(f_p95)} | "
+            f"非形式化 P95 {fmt_ms(n_p95)}"
+        )
+        if f_p95 and n_p95 and f_p95 / n_p95 >= 1.5:
+            print(f"  → 形式化 P95 高 {f_p95 / n_p95:.1f} 倍，是可疑拖慢项")
+        else:
+            print("  → 形式化没有明显更高，当前数据不支持它是主要瓶颈")
+    else:
+        print("  没有 L2.2 命中记录")
+    print()
+    slow = db.get("slow_action_types") or []
+    print("[最慢工具 Top 5]")
+    if slow:
+        for i, row in enumerate(slow[:5], 1):
+            print(
+                f"  {i}. {row.get('action_type') or '未知':<12} "
+                f"{row.get('count', 0):>8,} 次 | 平均 {fmt_ms(row.get('avg_ms')):>10} | "
+                f"最大 {fmt_ms(row.get('max_ms')):>10}"
+            )
+    else:
+        print("  无 action_type 数据")
+    print()
+    print("[配置]")
+    env = config.get("env") or {}
+    print(
+        f"  EXECUTOR_WORKERS={env.get('executor_workers')}（CPU 默认建议 "
+        f"{config.get('default_executor_workers')}） | WORKERS={env.get('workers')} | "
+        f"LLM_TIMEOUT={env.get('llm_timeout')} | SLOW_REQUEST_MS={env.get('slow_request_ms')} | "
+        f"DISABLE_LLM={env.get('disable_llm')}"
+    )
+    for finding in config.get("findings") or []:
+        print(f"  ! {finding}")
+    deny_types = db.get("deny_risk_types") or []
+    if deny_types:
+        print("  Deny Top: " + " | ".join(
+            f"{r.get('risk_type') or 'unknown'} {r.get('count', 0):,}"
+            for r in deny_types[:5]
+        ))
+    print()
+    print("=" * 68)
+    print("[一句话结论]")
+    print(f"  {report.get('overall_conclusion') or '—'}")
+    print("=" * 68)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="AgentMoss 性能/误报健康检查（只读）")
     ap.add_argument("--db", default="", help="AgentGate SQLite 路径；默认自动查找")
@@ -811,20 +933,12 @@ def main() -> int:
     }
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out = Path(args.out).expanduser() if args.out else Path.cwd() / f"perf-report-{stamp}.md"
+    report["report_path"] = str(out)
     out.write_text(render_markdown(report), encoding="utf-8")
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(f"输出: {out}")
-        print(
-            "\n指标说明：平均 = 全部请求耗时的算术平均；"
-            "P50/P95/P99 = 分别有 50%/95%/99% 的请求耗时不超过该值；"
-            "P95 远高于平均表示少数请求特别慢，不代表每条都慢。"
-        )
-        print("\n=== 性能/误报健康摘要 ===")
-        for item in conclusions:
-            print(f"- {item}")
-        print(f"\n一句话结论：{overall}")
+        print_console_report(report)
     return 0
 
 

@@ -87,6 +87,24 @@ def test_overall_conclusion_prefers_l3_when_mostly_called(tmp_path: Path):
     assert "L3 实际调用占 60.00%" in text
 
 
+def test_console_report_is_sectioned(tmp_path: Path, capsys):
+    doctor = _load_doctor()
+    db = doctor.query_db(_make_db(tmp_path), "")
+    doctor.print_console_report({
+        "report_path": "/tmp/report.md",
+        "db_stats": db,
+        "config": {"env": {}, "default_executor_workers": 64, "findings": []},
+        "health_samples": [],
+        "log": {"path": "", "slow_lines": 0},
+        "overall_conclusion": "一句话结论",
+    })
+    out = capsys.readouterr().out
+    assert "[耗时]" in out
+    assert "[L3 调用]" in out
+    assert "[最慢工具 Top 5]" in out
+    assert "[一句话结论]" in out
+
+
 def test_render_markdown_contains_conclusions(tmp_path: Path):
     doctor = _load_doctor()
     db = doctor.query_db(_make_db(tmp_path), "")
