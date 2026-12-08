@@ -533,17 +533,18 @@ def build_conclusions(db: dict, health: list[dict], log: dict, config: dict) -> 
     unknown = int(l3.get("unknown") or 0)
     if called > 0 and called / total >= 0.5:
         c.append(
-            f"L3 实际调用 {called}/{total}（{pct(called,total)}），"
+            f"L3 实际调用 {called} 条，占总记录 {total} 的 {pct(called,total)}；"
             f"平均耗时 {fmt_ms(avg)}、P95 {fmt_ms(p95)}：L3 是主要耗时候选。"
         )
     elif not_called > 0 and not_called / total >= 0.5:
         c.append(
-            f"L3 未实际调用 {not_called}/{total}（{pct(not_called,total)}）；"
-            f"另有未知 {unknown} 条（{pct(unknown,total)}）。L3 不是主要耗时来源。"
+            f"L3 未实际调用 {not_called} 条，占总记录 {total} 的 {pct(not_called,total)}；"
+            f"实际调用 {called} 条（{pct(called,total)}），未知 {unknown} 条（{pct(unknown,total)}）。"
+            "L3 不是主要耗时来源。"
         )
     else:
         c.append(
-            f"L3 结局数据不足：实际调用 {called}、未调用 {not_called}、未知 {unknown}；"
+            f"L3 结局数据不足：实际调用 {called} 条、未实际调用 {not_called} 条、未知 {unknown} 条；"
             "不能仅凭平均耗时判定 L3 占比。"
         )
     if avg and p95 and p95 >= avg * 2:
@@ -660,16 +661,28 @@ def render_markdown(report: dict) -> str:
         f"{dur.get('over_1s', 0)} / {dur.get('over_5s', 0)} / {dur.get('over_10s', 0)} / "
         f"{dur.get('over_30s', 0)} / {dur.get('over_60s', 0)} / {dur.get('over_300s', 0)}",
         "",
-        "> 平均 = 所有请求耗时的算术平均；P50/P95/P99 = 分别有 50%/95%/99% 的请求不超过该耗时。"
-        "P95 远高于平均，说明少数慢请求把平均拉高，排查时要同时看 P95/P99/最大耗时。",
+        "> **指标说明：**",
+        "> - **平均**：所有请求耗时相加 ÷ 请求数。少数超时会把平均值拉高。",
+        "> - **P50**：把请求耗时从小到大排序，第 50% 位置的值；即一半请求比它快、一半比它慢。",
+        "> - **P95**：95% 的请求耗时 ≤ 这个值，剩下 5% 比它更慢；看大多数用户体验，排除最慢的 5%。",
+        "> - **P99**：99% 的请求耗时 ≤ 这个值，剩下 1% 比它更慢；看长尾/极端慢请求。",
+        "> - **最大**：最慢的一条请求。",
+        ">",
+        "> 所以 P95 远高于平均，表示“大多数请求不算太慢，但少数请求特别慢”，"
+        "不能理解成“每条请求都要 301.7ms”。排查时要同时看 P50（典型）、P95（大多数）、P99/最大（长尾）。",
         "",
         "## 3. L3 占比",
         "",
-        f"- L3 实际调用 / 未调用 / 未知：{db.get('l3_summary', {}).get('called', 0)} / "
-        f"{db.get('l3_summary', {}).get('not_called', 0)} / {db.get('l3_summary', {}).get('unknown', 0)}",
-        f"- 占比：实际调用 {pct(int(db.get('l3_summary', {}).get('called', 0) or 0), int(db.get('total') or 0))} / "
-        f"未调用 {pct(int(db.get('l3_summary', {}).get('not_called', 0) or 0), int(db.get('total') or 0))} / "
-        f"未知 {pct(int(db.get('l3_summary', {}).get('unknown', 0) or 0), int(db.get('total') or 0))}",
+        f"- 总记录：{db.get('total', 0)} 条",
+        f"- L3 实际调用：{db.get('l3_summary', {}).get('called', 0)} 条"
+        f"（{pct(int(db.get('l3_summary', {}).get('called', 0) or 0), int(db.get('total') or 0))}）",
+        f"- L3 未实际调用：{db.get('l3_summary', {}).get('not_called', 0)} 条"
+        f"（{pct(int(db.get('l3_summary', {}).get('not_called', 0) or 0), int(db.get('total') or 0))}）",
+        f"- L3 未知：{db.get('l3_summary', {}).get('unknown', 0)} 条"
+        f"（{pct(int(db.get('l3_summary', {}).get('unknown', 0) or 0), int(db.get('total') or 0))}）",
+        "",
+        "> `实际调用` = 真正发起了 LLM 请求；`未实际调用` = L1/L2 已短路、L3 被跳过或熔断，"
+        "没有发 LLM 请求；`未知` = 旧记录没有 l3_outcome 字段。百分比的分母都是总记录数。",
     ]
     for row in db.get("l3_outcomes") or []:
         lines.append(f"- {row['outcome']}：{row['count']} 条，平均 {fmt_ms(row['avg_ms'])}")
@@ -746,6 +759,11 @@ def main() -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(f"输出: {out}")
+        print(
+            "\n指标说明：平均 = 全部请求耗时的算术平均；"
+            "P50/P95/P99 = 分别有 50%/95%/99% 的请求耗时不超过该值；"
+            "P95 远高于平均表示少数请求特别慢，不代表每条都慢。"
+        )
         print("\n=== 性能/误报健康摘要 ===")
         for item in conclusions:
             print(f"- {item}")

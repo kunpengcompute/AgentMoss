@@ -95,6 +95,9 @@ def test_render_markdown_contains_conclusions(tmp_path: Path):
         "health_samples": [],
         "conclusions": conclusions,
     })
-    assert "L3 实际调用 / 未调用 / 未知：3 / 2 / 0" in md
+    assert "- L3 实际调用：3 条" in md
+    assert "- L3 未实际调用：2 条" in md
+    assert "- L3 未知：0 条" in md
     assert "P50：8000.0 ms" in md
+    assert "**P50**" in md and "**P95**" in md and "**P99**" in md
     assert "L2.2：1 条" in md
