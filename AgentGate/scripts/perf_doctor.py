@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""perf_doctor.py — AgentMoss 现场性能/误报健康检查（只读，标准库）。
+
+目标：客户现场一条命令回答：
+- 实际生效的并发/超时配置与 CPU 默认值是否匹配？
+- 请求耗时多少，慢在 L3、排队，还是 L2.2 形式化？
+- L3 实际调用占比、失败/熔断/跳过情况；
+- Deny 的风险类型分布（误报排查的入口，不做逐条定性）。
+
+只读：不重启服务、不改配置、不写 DB、不读全量日志；只查本机 SQLite 和
+localhost health 接口，不上传任何数据。
+
+用法：
+    python3 perf_doctor.py
+    python3 perf_doctor.py --since 1d --sample-seconds 10
+    python3 perf_doctor.py --db /path/agent_gate.db --log /path/agentmoss.log
+    python3 perf_doctor.py --json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+SCRIPT_VERSION = "1.0"
+HEALTH_PORTS = tuple(range(9090, 9100))
+
+
+def eprint(*args) -> None:
+    print(*args, file=sys.stderr)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def parse_since(value: str) -> str:
+    if not value or value.lower() in ("all", "0"):
+        return ""
+    value = value.strip()
+    m = re.fullmatch(r"(\d+)\s*([dh])", value, re.I)
+    if m:
+        n = int(m.group(1))
+        delta = timedelta(hours=n) if m.group(2).lower() == "h" else timedelta(days=n)
+        return (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%d %H:%M:%S")
+    return value
+
+
+def fmt_ms(value) -> str:
+    if value is None:
+        return "—"
+    return f"{float(value):.1f} ms"
+
+
+def pct(part: int, total: int) -> str:
+    if total <= 0:
+        return "—"
+    return f"{part / total * 100:.1f}%"
+
+
+def percentile(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * q))))
+    return float(ordered[idx])
+
+
+def _proc_info(pid: int) -> tuple[list[str], dict[str, str], str]:
+    argv: list[str] = []
+    env: dict[str, str] = {}
+    cwd = ""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = [x.decode("utf-8", "replace") for x in raw if x]
+    except OSError:
+        pass
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        for item in raw:
+            if b"=" in item:
+                k, v = item.split(b"=", 1)
+                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    except OSError:
+        pass
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        pass
+    return argv, env, cwd
+
+
+def _ps_lines() -> list[tuple[int, str]]:
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid,args"], text=True, errors="replace", timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows: list[tuple[int, str]] = []
+    for line in out.splitlines()[1:]:
+        m = re.match(r"\s*(\d+)\s+(.*)", line)
+        if m:
+            rows.append((int(m.group(1)), m.group(2)))
+    return rows
+
+
+def find_process(pattern: str) -> tuple[int | None, list[str], dict[str, str], str]:
+    me = os.getpid()
+    for pid, args in _ps_lines():
+        if pid == me or "perf_doctor" in args:
+            continue
+        if re.search(pattern, args, re.I):
+            argv, env, cwd = _proc_info(pid)
+            return pid, argv, env, cwd
+    return None, [], {}, ""
+
+
+def _arg_value(argv: list[str], *names: str) -> str:
+    for i, arg in enumerate(argv):
+        for name in names:
+            if arg == name and i + 1 < len(argv):
+                return argv[i + 1]
+            if arg.startswith(name + "="):
+                return arg.split("=", 1)[1]
+    return ""
+
+
+def _valid_db(path: Path) -> bool:
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        con.execute("SELECT 1 FROM tool_calls LIMIT 1")
+        con.close()
+        return True
+    except Exception:
+        return False
+
+
+def find_db(explicit: str, gate_args: list[str], gate_env: dict[str, str], gate_cwd: str) -> Path | None:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    for key in ("AGENT_GATE_STORAGE_DB_PATH", "AGENT_GATE_DB", "AGENT_GATE_DATABASE"):
+        if gate_env.get(key):
+            candidates.append(Path(gate_env[key]).expanduser())
+    db_arg = _arg_value(gate_args, "--db-path", "--db_path")
+    if db_arg:
+        candidates.append(Path(db_arg).expanduser())
+    data = gate_env.get("AGENT_GATE_DATA_DIR", "")
+    if data:
+        candidates += [Path(data).expanduser() / "agent_gate.db", Path(data).expanduser() / "gate.db"]
+    if gate_cwd:
+        candidates += [
+            Path(gate_cwd) / "data" / "gate" / "gate.db",
+            Path(gate_cwd) / "agent_gate.db",
+            Path(gate_cwd) / "gate.db",
+        ]
+    home = Path.home()
+    candidates += [
+        home / ".config" / "agentgate" / "agent_gate.db",
+        home / ".config" / "agentgate" / "gate.db",
+        home / ".agentgate" / "agent_gate.db",
+        home / ".agentgate" / "gate.db",
+        Path("/var/lib/agentgate/agent_gate.db"),
+        Path("/var/lib/agentgate/gate.db"),
+        Path("/opt/agentgate/data/agent_gate.db"),
+    ]
+    seen: set[Path] = set()
+    for p in candidates:
+        try:
+            p = p.resolve()
+        except OSError:
+            continue
+        if p in seen:
+            continue
+        seen.add(p)
+        if p.is_file() and _valid_db(p):
+            return p
+    return None
+
+
+def health_snapshot(port: int) -> dict | None:
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/v1/health", timeout=1.0
+        ) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+            if isinstance(data, dict):
+                data["_port"] = port
+                return data
+    except Exception:
+        return None
+    return None
+
+
+def find_health(env: dict[str, str], argv: list[str]) -> tuple[int | None, dict | None]:
+    port_arg = _arg_value(argv, "--port")
+    ports: list[int] = []
+    for v in (env.get("AGENT_MOSS_ACTUAL_PORT"), env.get("AGENT_MOSS_PORT"), port_arg):
+        try:
+            if v:
+                ports.append(int(v))
+        except ValueError:
+            pass
+    ports += [p for p in HEALTH_PORTS if p not in ports]
+    for port in ports:
+        snap = health_snapshot(port)
+        if snap:
+            return port, snap
+    return None, None
+
+
+def sample_health(port: int, seconds: int) -> list[dict]:
+    samples: list[dict] = []
+    if not port or seconds <= 0:
+        return samples
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        snap = health_snapshot(port)
+        if snap:
+            metrics = snap.get("metrics") or {}
+            samples.append({
+                "time": now_iso(),
+                "status": snap.get("status"),
+                "executor_queue": metrics.get("executor_queue"),
+                "loop_lag_ms": metrics.get("loop_lag_ms"),
+                "loop_lag_max_ms": metrics.get("loop_lag_max_ms"),
+                "pools": metrics.get("pools"),
+                "llm_circuit": metrics.get("llm_circuit"),
+                "chain_usage_pct": metrics.get("chain_usage_pct"),
+                "chain_nodes": metrics.get("chain_nodes"),
+                "chain_capacity": metrics.get("chain_capacity"),
+            })
+        time.sleep(1)
+    return samples
+
+
+def table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(r[1]) for r in con.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
+
+
+def _json_load(value, default):
+    if value is None or value == "":
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value)
+    except Exception:
+        return default
+
+
+def query_db(db: Path, since: str) -> dict:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only=ON")
+    con.execute("BEGIN")
+    tc_cols = table_columns(con, "tool_calls")
+    where = []
+    params: list = []
+    if since and "called_at" in tc_cols:
+        where.append("tc.called_at >= ?")
+        params.append(since)
+    where_sql = " AND ".join(where) if where else "1=1"
+    out: dict = {"db": str(db), "since": since}
+
+    total = int(con.execute(
+        f"SELECT COUNT(*) FROM tool_calls tc WHERE {where_sql}", params
+    ).fetchone()[0] or 0)
+    out["total"] = total
+    decisions: dict[str, int] = {}
+    for r in con.execute(
+        f"SELECT COALESCE(tc.decision, '') AS d, COUNT(*) AS n "
+        f"FROM tool_calls tc WHERE {where_sql} GROUP BY d",
+        params,
+    ):
+        decisions[str(r["d"] or "unknown")] = int(r["n"] or 0)
+    out["decisions"] = decisions
+
+    duration_expr = "tc.analysis_duration_ms" if "analysis_duration_ms" in tc_cols else "NULL"
+    durations = [
+        float(r[0]) for r in con.execute(
+            f"SELECT {duration_expr} FROM tool_calls tc WHERE {where_sql}", params
+        ) if r[0] is not None
+    ]
+    out["duration"] = {
+        "count": len(durations),
+        "avg_ms": round(statistics.mean(durations), 1) if durations else None,
+        "p50_ms": percentile(durations, 0.50),
+        "p95_ms": percentile(durations, 0.95),
+        "p99_ms": percentile(durations, 0.99),
+        "max_ms": max(durations) if durations else None,
+        "over_1s": sum(1 for v in durations if v >= 1000),
+        "over_5s": sum(1 for v in durations if v >= 5000),
+        "over_10s": sum(1 for v in durations if v >= 10000),
+        "over_30s": sum(1 for v in durations if v >= 30000),
+        "over_60s": sum(1 for v in durations if v >= 60000),
+        "over_300s": sum(1 for v in durations if v >= 300000),
+    }
+
+    # L3 结局：优先 SQLite JSON1，不可用则逐行解析。
+    l3_rows: list[tuple[str, int, float | None]] = []
+    if "moss_response" in tc_cols:
+        try:
+            expr = (
+                "CASE WHEN json_valid(tc.moss_response) "
+                "THEN NULLIF(json_extract(tc.moss_response, '$.l3_outcome'), '') END"
+            )
+            l3_rows = [
+                (str(r["l3"] or ""), int(r["n"] or 0),
+                 None if r["avg_ms"] is None else float(r["avg_ms"]))
+                for r in con.execute(
+                    f"SELECT {expr} AS l3, COUNT(*) AS n, "
+                    f"AVG({duration_expr}) AS avg_ms FROM tool_calls tc "
+                    f"WHERE {where_sql} GROUP BY l3",
+                    params,
+                )
+            ]
+        except sqlite3.OperationalError:
+            agg: dict[str, list] = {}
+            for r in con.execute(
+                f"SELECT tc.moss_response AS moss, {duration_expr} AS dur "
+                f"FROM tool_calls tc WHERE {where_sql}",
+                params,
+            ):
+                moss = _json_load(r["moss"], {})
+                key = str(moss.get("l3_outcome") or "") if isinstance(moss, dict) else ""
+                item = agg.setdefault(key, [0, 0.0, 0])
+                item[0] += 1
+                if r["dur"] is not None:
+                    item[1] += float(r["dur"])
+                    item[2] += 1
+            l3_rows = [
+                (k, n, None if dn == 0 else s / dn)
+                for k, (n, s, dn) in agg.items()
+            ]
+    out["l3_outcomes"] = [
+        {"outcome": k or "unknown", "count": n,
+         "avg_ms": None if avg is None else round(avg, 1)}
+        for k, n, avg in sorted(l3_rows, key=lambda x: -x[1])
+    ]
+    called = {"ok", "reasoning_fallback", "fail_open", "fail_closed", "failed_but_blocked"}
+    not_called = {"not_reached", "skipped", "circuit_open"}
+    out["l3_summary"] = {
+        "called": sum(n for k, n, _ in l3_rows if k in called),
+        "not_called": sum(n for k, n, _ in l3_rows if k in not_called),
+        "unknown": sum(n for k, n, _ in l3_rows if k not in called | not_called),
+    }
+
+    # 层命中：L2.2 / L2.2-stateful / L3.1；按请求耗时做相关性。
+    layer_expr = "COALESCE(tc.violated_layers, '[]')" if "violated_layers" in tc_cols else "'[]'"
+    layer_counts: dict[str, int] = {"L2.2": 0, "L2.2-stateful": 0, "L3.1": 0}
+    layer_durations: dict[str, list[float]] = {k: [] for k in layer_counts}
+    for r in con.execute(
+        f"SELECT {layer_expr} AS layers, {duration_expr} AS dur "
+        f"FROM tool_calls tc WHERE {where_sql}", params,
+    ):
+        layers = _json_load(r["layers"], [])
+        if not isinstance(layers, list):
+            layers = []
+        text = " ".join(str(x) for x in layers)
+        dur = float(r["dur"]) if r["dur"] is not None else None
+        for key in layer_counts:
+            if key in text:
+                layer_counts[key] += 1
+                if dur is not None:
+                    layer_durations[key].append(dur)
+    out["layers"] = {
+        key: {
+            "count": layer_counts[key],
+            "avg_ms": round(statistics.mean(vals), 1) if vals else None,
+            "p95_ms": percentile(vals, 0.95),
+        }
+        for key, vals in layer_durations.items()
+    }
+
+    # 慢 action_type / Deny risk_type
+    if "action_type" in tc_cols:
+        out["slow_action_types"] = [
+            {"action_type": str(r["action_type"] or ""), "count": int(r["n"] or 0),
+             "avg_ms": None if r["avg_ms"] is None else round(float(r["avg_ms"]), 1),
+             "max_ms": None if r["max_ms"] is None else round(float(r["max_ms"]), 1)}
+            for r in con.execute(
+                f"SELECT COALESCE(tc.action_type, '') AS action_type, COUNT(*) AS n, "
+                f"AVG({duration_expr}) AS avg_ms, MAX({duration_expr}) AS max_ms "
+                f"FROM tool_calls tc WHERE {where_sql} GROUP BY action_type "
+                f"ORDER BY avg_ms DESC LIMIT 12", params,
+            )
+        ]
+    out["deny_risk_types"] = [
+        {"risk_type": str(r["rt"] or ""), "count": int(r["n"] or 0)}
+        for r in con.execute(
+            f"SELECT COALESCE(tc.risk_type, '') AS rt, COUNT(*) AS n "
+            f"FROM tool_calls tc WHERE {where_sql} AND tc.decision = 'Deny' "
+            f"GROUP BY rt ORDER BY n DESC LIMIT 12", params,
+        )
+    ]
+    con.rollback()
+    con.close()
+    return out
+
+
+def find_log(env: dict[str, str], cwd: str, explicit: str) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.is_file() else None
+    candidates: list[Path] = []
+    data = env.get("AGENT_MOSS_DATA_DIR", "")
+    if data:
+        candidates += [Path(data).expanduser() / "logs" / "agentmoss.log",
+                       Path(data).expanduser() / "agentmoss.log"]
+    if cwd:
+        candidates += [Path(cwd) / "logs" / "agentmoss.log", Path(cwd) / "agentmoss.log"]
+    candidates += [
+        Path.home() / ".config" / "agentmoss" / "logs" / "agentmoss.log",
+        Path("/var/log/agentmoss.log"),
+        Path("/var/log/agentmoss/agentmoss.log"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def analyze_log(path: Path | None) -> dict:
+    out = {"path": str(path) if path else "", "slow_lines": 0,
+           "avg_queue_ms": None, "avg_work_ms": None, "samples": [],
+           "has_pool_line": False}
+    if not path:
+        return out
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > 8 * 1024 * 1024:
+                f.seek(-8 * 1024 * 1024, os.SEEK_END)
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return out
+    out["has_pool_line"] = "分析线程池" in text
+    queue: list[float] = []
+    work: list[float] = []
+    pat = re.compile(
+        r"慢请求:\s*总\s*([\d.]+)ms\s*=\s*排队\s*([\d.]+)ms\s*\+\s*计算\s*([\d.]+)ms"
+    )
+    for m in pat.finditer(text):
+        out["slow_lines"] += 1
+        queue.append(float(m.group(2)))
+        work.append(float(m.group(3)))
+        if len(out["samples"]) < 8:
+            out["samples"].append(m.group(0))
+    if queue:
+        out["avg_queue_ms"] = round(statistics.mean(queue), 1)
+        out["avg_work_ms"] = round(statistics.mean(work), 1)
+    return out
+
+
+def audit_config(env: dict[str, str], cpu: int) -> dict:
+    keys = {
+        "executor_workers": ("AGENT_MOSS_EXECUTOR_WORKERS", None),
+        "workers": ("AGENT_MOSS_WORKERS", "1"),
+        "llm_timeout": ("AGENT_MOSS_LLM_TIMEOUT", "300"),
+        "slow_request_ms": ("AGENT_MOSS_SLOW_REQUEST_MS", "1000"),
+        "disable_llm": ("AGENT_MOSS_DISABLE_LLM", ""),
+    }
+    values: dict[str, str] = {}
+    for name, (key, default) in keys.items():
+        values[name] = env.get(key, default if default is not None else "未设置")
+    default_workers = max(32, cpu * 8)
+    workers_raw = values["executor_workers"]
+    try:
+        workers = int(workers_raw)
+    except ValueError:
+        workers = default_workers
+    findings: list[str] = []
+    if workers < default_workers:
+        findings.append(
+            f"EXECUTOR_WORKERS={workers} 低于本机默认值 {default_workers}"
+            f"（CPU {cpu}，默认 max(32, CPU*8)）"
+        )
+    if values["slow_request_ms"] in ("0", ""):
+        findings.append("SLOW_REQUEST_MS 为 0/空，慢请求告警被关闭，现场无法从日志定位")
+    if values["disable_llm"] == "1":
+        findings.append("DISABLE_LLM=1：L3 未启用，所有耗时只来自 L1/L2/排队")
+    return {
+        "cpu_count": cpu,
+        "env": values,
+        "default_executor_workers": default_workers,
+        "findings": findings,
+    }
+
+
+def build_conclusions(db: dict, health: list[dict], log: dict, config: dict) -> list[str]:
+    c: list[str] = []
+    total = int(db.get("total") or 0)
+    dur = db.get("duration") or {}
+    l3 = db.get("l3_summary") or {}
+    p95 = dur.get("p95_ms")
+    avg = dur.get("avg_ms")
+    if total <= 0:
+        c.append("时间范围内没有 tool_calls，无法判断性能。")
+        return c
+    called = int(l3.get("called") or 0)
+    not_called = int(l3.get("not_called") or 0)
+    if called > 0 and called / total >= 0.5:
+        c.append(
+            f"L3 实际调用 {called}/{total}（{pct(called,total)}），"
+            f"平均耗时 {fmt_ms(avg)}、P95 {fmt_ms(p95)}：L3 是主要耗时候选。"
+        )
+    elif not_called > 0 and not_called / total >= 0.5:
+        c.append(
+            f"L3 未实际调用 {not_called}/{total}（{pct(not_called,total)}）："
+            "L3 不是主要耗时来源，重点查排队/引擎/存储。"
+        )
+    else:
+        c.append("L3 结局数据不足或缺失，不能仅凭平均耗时判定 L3 占比。")
+    if avg and p95 and p95 >= avg * 2:
+        c.append(f"P95({fmt_ms(p95)}) 远高于平均({fmt_ms(avg)})：可能是少量超时/排队拖尾，不要只看平均值。")
+    queues = [
+        float(s["executor_queue"]) for s in health
+        if s.get("executor_queue") is not None
+    ]
+    if queues:
+        c.append(f"health 采样 executor_queue 最大 {max(queues):.0f}、平均 {statistics.mean(queues):.1f}；>0 说明线程池排过队。")
+    if log.get("slow_lines"):
+        q = log.get("avg_queue_ms")
+        w = log.get("avg_work_ms")
+        if q is not None and w is not None:
+            c.append(f"慢请求日志：排队均值 {fmt_ms(q)}、计算均值 {fmt_ms(w)}。")
+            if q > w:
+                c.append("慢请求以排队为主：优先扩线程池/降低单请求耗时，而不是只扩模型配额。")
+            else:
+                c.append("慢请求以计算为主：优先查 L3 模型/单次分析耗时。")
+    elif log.get("path"):
+        c.append("未在日志中找到慢请求告警：检查日志级别/轮转/是否跑错进程。")
+    else:
+        c.append("未找到 AgentMoss 日志：排队拆分只能依赖 health 采样。")
+    layers = db.get("layers") or {}
+    formal = (layers.get("L2.2") or {}).get("count", 0) + (layers.get("L2.2-stateful") or {}).get("count", 0)
+    if formal:
+        f_avg = (layers.get("L2.2") or {}).get("avg_ms")
+        c.append(
+            f"L2.2 形式化命中 {formal} 条，命中请求平均 {fmt_ms(f_avg)}；"
+            "若 P95 明显高于非形式化请求，再确认是否串行锁/状态库争用。"
+        )
+    if config.get("findings"):
+        for finding in config["findings"]:
+            if "DISABLE_LLM" in finding and called > 0:
+                c.append(
+                    "当前进程 DISABLE_LLM=1，但 DB 中有 L3 历史记录；"
+                    "本次耗时统计混合了不同配置，建议按时间段拆分后再比较。"
+                )
+            else:
+                c.append(finding)
+    return c
+
+
+def render_markdown(report: dict) -> str:
+    db = report.get("db_stats") or {}
+    dur = db.get("duration") or {}
+    cfg = report.get("config") or {}
+    log = report.get("log") or {}
+    health = report.get("health_samples") or []
+    lines = [
+        "# AgentMoss 性能/误报健康报告",
+        "",
+        f"- 生成时间：{report['generated_at']}",
+        f"- 脚本版本：{report['script_version']}",
+        f"- DB：{db.get('db') or report.get('db_path') or '未找到'}",
+        f"- 统计范围：{report.get('since') or '全部'}",
+        "",
+        "## 1. 运行配置",
+        "",
+        f"- CPU：{cfg.get('cpu_count')}",
+        f"- EXECUTOR_WORKERS：{cfg.get('env', {}).get('executor_workers')}（默认建议 {cfg.get('default_executor_workers')}）",
+        f"- WORKERS / LLM_TIMEOUT / SLOW_REQUEST_MS / DISABLE_LLM："
+        f"{cfg.get('env', {}).get('workers')} / {cfg.get('env', {}).get('llm_timeout')} / "
+        f"{cfg.get('env', {}).get('slow_request_ms')} / {cfg.get('env', {}).get('disable_llm')}",
+        "",
+        "## 2. 请求与耗时",
+        "",
+        f"- 总请求：{db.get('total', 0)}，决策：{db.get('decisions', {})}",
+        f"- 平均：{fmt_ms(dur.get('avg_ms'))}，P50：{fmt_ms(dur.get('p50_ms'))}，"
+        f"P95：{fmt_ms(dur.get('p95_ms'))}，P99：{fmt_ms(dur.get('p99_ms'))}，最大：{fmt_ms(dur.get('max_ms'))}",
+        f"- >1s / >5s / >10s / >30s / >60s / >300s："
+        f"{dur.get('over_1s', 0)} / {dur.get('over_5s', 0)} / {dur.get('over_10s', 0)} / "
+        f"{dur.get('over_30s', 0)} / {dur.get('over_60s', 0)} / {dur.get('over_300s', 0)}",
+        "",
+        "## 3. L3 占比",
+        "",
+        f"- L3 实际调用 / 未调用 / 未知：{db.get('l3_summary', {}).get('called', 0)} / "
+        f"{db.get('l3_summary', {}).get('not_called', 0)} / {db.get('l3_summary', {}).get('unknown', 0)}",
+    ]
+    for row in db.get("l3_outcomes") or []:
+        lines.append(f"- {row['outcome']}：{row['count']} 条，平均 {fmt_ms(row['avg_ms'])}")
+    lines += ["", "## 4. 层与慢请求", ""]
+    for key, val in (db.get("layers") or {}).items():
+        lines.append(f"- {key}：{val.get('count', 0)} 条，平均 {fmt_ms(val.get('avg_ms'))}，P95 {fmt_ms(val.get('p95_ms'))}")
+    if health:
+        qmax = max((s.get("executor_queue") is not None, s.get("executor_queue") or 0) for s in health)
+        lines.append(f"- health 采样 {len(health)} 次，executor_queue 最大 {qmax[1]}；状态：{health[-1].get('status')}")
+    lines.append(f"- 慢请求日志：{log.get('slow_lines', 0)} 条"
+                 f"（排队均值 {fmt_ms(log.get('avg_queue_ms'))}，计算均值 {fmt_ms(log.get('avg_work_ms'))}）")
+    lines += ["", "## 5. 误报健康度", ""]
+    for row in db.get("deny_risk_types") or []:
+        lines.append(f"- Deny {row['risk_type'] or 'unknown'}：{row['count']} 条")
+    lines += ["", "> 完整误报逐条分类请使用 collect_fp_evidence.py 生成证据包。", "", "## 6. 结论", ""]
+    for item in report.get("conclusions") or []:
+        lines.append(f"- {item}")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="AgentMoss 性能/误报健康检查（只读）")
+    ap.add_argument("--db", default="", help="AgentGate SQLite 路径；默认自动查找")
+    ap.add_argument("--since", default="1d", help="时间范围：1d/7d/24h/all，默认 1d")
+    ap.add_argument("--sample-seconds", type=int, default=5, help="health 采样秒数，0=不采样")
+    ap.add_argument("--log", default="", help="agentmoss.log 路径；默认自动查找")
+    ap.add_argument("--out", default="", help="Markdown 输出路径；默认 perf-report-<host>-<ts>.md")
+    ap.add_argument("--json", action="store_true", help="stdout 输出 JSON，不打印 Markdown 摘要")
+    args = ap.parse_args()
+
+    moss_pid, moss_argv, moss_env, moss_cwd = find_process(r"agent[-_]moss.*server")
+    gate_pid, gate_argv, gate_env, gate_cwd = find_process(r"agent[-_]gate.*server")
+    db = find_db(args.db, gate_argv, gate_env, gate_cwd)
+    port, health = find_health(moss_env, moss_argv)
+    health_samples = sample_health(port, args.sample_seconds) if port else []
+    log_path = find_log(moss_env, moss_cwd, args.log)
+    config = audit_config(moss_env, os.cpu_count() or 1)
+    db_stats = query_db(db, parse_since(args.since)) if db else {}
+    log_stats = analyze_log(log_path)
+    conclusions = build_conclusions(db_stats, health_samples, log_stats, config)
+    report = {
+        "generated_at": now_iso(),
+        "script_version": SCRIPT_VERSION,
+        "db_path": str(db) if db else "",
+        "since": parse_since(args.since),
+        "moss_pid": moss_pid,
+        "gate_pid": gate_pid,
+        "config": config,
+        "db_stats": db_stats,
+        "health_port": port,
+        "health_samples": health_samples,
+        "log": log_stats,
+        "conclusions": conclusions,
+    }
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = Path(args.out).expanduser() if args.out else Path.cwd() / f"perf-report-{stamp}.md"
+    out.write_text(render_markdown(report), encoding="utf-8")
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"输出: {out}")
+        print("\n=== 性能/误报健康摘要 ===")
+        for item in conclusions:
+            print(f"- {item}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
