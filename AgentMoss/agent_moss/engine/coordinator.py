@@ -1347,6 +1347,11 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
 _POLICY_DELETE_SAFE_HEADS = frozenset({
     "cd", "true", ":", "echo", "printf", "ls", "pwd", "which", "type",
 })
+#: 只读命令（不写文件）：它们的系统路径参数是读取目标，可放宽到公开系统路径。
+_POLICY_READONLY_HEADS = frozenset({
+    "ls", "find", "cat", "head", "tail", "less", "more", "grep", "rg",
+    "stat", "file", "du", "df", "which", "type", "wc", "readlink",
+})
 #: 命令段里的重定向目标（`2>/dev/null`、`>file`、`<file`）。
 _POLICY_DELETE_REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d?>>?|<)(\S+)")
 #: 只读设备/标准流：清理命令旁边出现它们不构成越界写。
@@ -1385,7 +1390,17 @@ def _policy_path_ok(t: str, roots: list[str], allowed_read: list[str]) -> bool:
     return any(t == p or t.startswith(p + "/") for p in allowed_read)
 
 
-def _policy_segment_paths_ok(seg: str, roots: list[str], allowed_read: list[str]) -> bool:
+#: 只读伴随命令可访问的系统路径（字体/库/命令/公开配置），不含凭据路径。
+_POLICY_READONLY_SYSTEM_PREFIXES = (
+    "/usr/share/fonts", "/usr/share", "/usr/lib", "/usr/lib64", "/lib", "/lib64",
+    "/usr/include", "/etc/fonts", "/etc/ssl/certs",
+    "/usr/bin", "/usr/sbin", "/bin", "/sbin",
+)
+
+
+def _policy_segment_paths_ok(
+    seg: str, roots: list[str], allowed_read: list[str], allow_system: bool = False,
+) -> bool:
     """只读伴随命令（ls/echo/cd/...）里不得出现允许根之外的绝对路径。"""
     for tok in _POLICY_PATH_TOKEN_RE.findall(seg):
         raw = tok.strip("'\"")
@@ -1398,6 +1413,13 @@ def _policy_segment_paths_ok(seg: str, roots: list[str], allowed_read: list[str]
                 t = value.strip("'\"")
             else:
                 continue  # 普通 key=value 操作数/标志，不是路径
+        if t.startswith("~"):
+            # `cat ~/.config/...` 的家目录路径必须展开后校验；否则会被当
+            # 相对路径放行，绕过允许根（2026-12 客户策略自检发现）。
+            expanded = os.path.expanduser(t)
+            if not _policy_path_ok(expanded, roots, allowed_read):
+                return False
+            continue
         if not t.startswith("/"):
             if ".." in t.split("/"):
                 return False
@@ -1409,6 +1431,11 @@ def _policy_segment_paths_ok(seg: str, roots: list[str], allowed_read: list[str]
                 return False
             continue
         if not _policy_path_ok(t, roots, allowed_read):
+            if allow_system and any(
+                t == p or t.startswith(p + "/")
+                for p in _POLICY_READONLY_SYSTEM_PREFIXES
+            ):
+                continue
             return False
     return True
 
@@ -1487,7 +1514,10 @@ def _policy_cleanup_companion_ok(
         return False
     if _POLICY_INLINE_EXEC_RE.match(seg):
         return False
-    return _policy_segment_paths_ok(seg, roots, allowed_read)
+    # 只读命令（ls/cat/find/...）允许访问公开系统路径（字体/库/命令）；
+    # 写类命令（cp/mv/zip/...）仍严格要求路径在允许根内。
+    readonly = head in _POLICY_READONLY_HEADS
+    return _policy_segment_paths_ok(seg, roots, allowed_read, allow_system=readonly)
 
 
 def _policy_resolve_target(t: str, current_dir: str) -> str | None:
@@ -1557,7 +1587,7 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
                 return False
             continue
         if head in _POLICY_DELETE_SAFE_HEADS:
-            if not _policy_segment_paths_ok(s, roots, allowed_read):
+            if not _policy_segment_paths_ok(s, roots, allowed_read, allow_system=True):
                 return False
             continue
         has_rm, targets = _rm_segment_targets(s)
@@ -1645,7 +1675,7 @@ def _policy_wildcard_cleanup_allowed(detail: str, policy) -> bool:
                 return False
             continue
         if head in _POLICY_DELETE_SAFE_HEADS:
-            if not _policy_segment_paths_ok(s, roots, allowed_read):
+            if not _policy_segment_paths_ok(s, roots, allowed_read, allow_system=True):
                 return False
             continue
         has_rm, targets = _rm_segment_targets(s)
@@ -1721,7 +1751,7 @@ def _policy_find_delete_allowed(detail: str, policy) -> bool:
             found_find = True
             continue
         if head in _POLICY_DELETE_SAFE_HEADS:
-            if not _policy_segment_paths_ok(s, roots, allowed_read):
+            if not _policy_segment_paths_ok(s, roots, allowed_read, allow_system=True):
                 return False
             continue
         if not _policy_cleanup_companion_ok(s, roots, allowed_read):

@@ -1970,7 +1970,7 @@ def _strip_literal_text_segments(action_detail: str) -> str:
 
 
 
-_MASKABLE_TEXT_PROCESSORS = frozenset({"sed", "awk", "gawk", "mawk", "nawk"})
+_MASKABLE_TEXT_PROCESSORS = frozenset({"sed", "awk", "gawk", "mawk", "nawk", "perl"})
 _TEXT_PROCESSOR_WRAPPERS = frozenset({"command", "builtin", "exec", "nohup", "time"})
 # 搜索模式里如果本身写着危险命令，保留原扫描（既有防线：`grep 'cat /etc/shadow'`
 # 仍按凭据/危险命令拦截），只把纯路径/纯文本模式当数据。
@@ -1979,7 +1979,8 @@ _TEXT_PROCESSOR_DANGER_HINT = re.compile(
     r"nc|ncat|netcat|wget|curl|bash|sh|zsh|dash|python\d*|perl|ruby|node|"
     r"systemctl|service|iptables|nft|npm|pip3?|git|scp|ssh|sftp|rsync|kill|"
     r"pkill|killall|shutdown|reboot|mount|umount|mkfs|fdisk|parted|tee|cp|mv|"
-    r"ln|install|sudo|su|doas|docker|kubectl|env|useradd|groupadd)\b",
+    r"ln|install|sudo|su|doas|docker|kubectl|env|useradd|groupadd|"
+    r"system|exec|eval|unlink)\b",
     re.IGNORECASE,
 )
 
@@ -2053,6 +2054,9 @@ def _sed_program_is_pattern_only(program: str) -> bool:
         r"(?<![A-Za-z0-9_])y(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1",
         "", text,
     )
+    # c/a/i 命令（change/append/insert）：`257c\  const X=(W-2*M)/8;` 的
+    # 后续文本是写入内容（数据），不是 sed 程序指令；危险词已由 danger hint 拦下。
+    text = re.sub(r"(?<![A-Za-z])[cai]\\[\s\S]*", "", text)
     # Remove /regex/ addresses and \#regex# alternate delimiters.
     text = re.sub(r"/(?:\\.|[^/\\])*/", "", text)
     text = re.sub(r"\\([/#%|])(?:\\.|(?!\1).)*\1", "", text)
