@@ -1,11 +1,15 @@
 """2026-12-08 客户误报修复的定点单测（命令替换/写入执行链/路径角色/export）。"""
 
+import re
+
 from agent_moss.engine.heuristic import (
     _classify_shell_path_roles,
     _command_substitutions_read_only,
     _mask_export_values,
     _strip_inline_py_strings_all,
+    _strip_literal_text_segments,
 )
+from agent_moss.scenarios import get_scenario_extensions
 from agent_moss.engine.inline_analyzer import (
     _has_read_modify_write,
     _only_system_info_reads,
@@ -92,6 +96,23 @@ def test_inline_read_modify_write_with_stmt():
         "    f.writelines(lines)\n"
     )
     assert _has_read_modify_write(code)
+
+
+def test_agent_browser_eval_literals_stripped():
+    out = _strip_literal_text_segments(
+        'agent-browser eval "fetch(\'/auth/static/x.js\')"'
+    )
+    assert "/auth/static/x.js" not in out
+
+
+def test_bank_path_rule_ignores_glob_and_url_slashes():
+    ext = get_scenario_extensions("bank")
+    pattern = re.compile(ext.extra_command_patterns[0].pattern)
+    # 相对 glob 与 URL 里的 `/` 不是绝对路径访问
+    assert not pattern.search("grep -r x pom.xml */pom.xml")
+    assert not pattern.search('agent-browser open "https://example.com/path"')
+    # 真实越界路径仍命中
+    assert pattern.search("cat /etc/passwd")
 
 
 def test_wildcard_delete_ignores_inline_py_strings():

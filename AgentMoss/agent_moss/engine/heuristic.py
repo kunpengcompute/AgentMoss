@@ -1911,7 +1911,14 @@ def _strip_literal_text_segments(action_detail: str) -> str:
         while _wi < len(words) and words[_wi].lower() in ("do", "then", "else", "elif", "{"):
             _wi += 1
         fw = words[_wi].lower() if _wi < len(words) else ""
-        if fw in ("echo", "printf"):
+        # `agent-browser eval "<js>"`：引号内是浏览器端 JS 代码（正则/字符串里的
+        # `/`、`fetch('/auth/...')`），不是 shell 路径/命令（2026-12 客户误报）。
+        _ab_eval = (
+            fw == "agent-browser"
+            and _wi + 1 < len(words)
+            and words[_wi + 1].lower() == "eval"
+        )
+        if fw in ("echo", "printf") or _ab_eval:
             # NEW-FP-Q（M21）：先剥 $() 内 python -c 纯输出（echo $(python3 -c 'print(1)')），
             # 否则下面的引号剥离只剥掉代码引号、$(python3 -c ) 骨架残留仍被 A51 命中；
             # 非纯输出（os.system 等）原样保留，A51 照常拦真威胁。
@@ -3547,7 +3554,8 @@ def _mask_read_source_system_info_paths(segment: str) -> str:
 #: 库/环境搜索路径变量：它们的值是运行时搜索路径，不是本次命令的访问目标。
 _LIB_PATH_ASSIGN_RE = re.compile(
     r"(?<![\w-])((?:export\s+)?(?:NODE_PATH|PYTHONPATH|LD_LIBRARY_PATH|PATH|HOME|PWD|"
-    r"GEM_HOME|GOPATH|CLASSPATH))=(['\"]?)([^\s;&|'\"]+)\2",
+    r"GEM_HOME|GOPATH|CLASSPATH|PUPPETEER_EXECUTABLE_PATH|CHROME_PATH|"
+    r"PLAYWRIGHT_BROWSERS_PATH|BROWSER|NODE_OPTIONS))=(['\"]?)([^\s;&|'\"]+)\2",
     re.IGNORECASE,
 )
 
