@@ -102,6 +102,25 @@ def test_wildcard_cleanup_allows_prefixed_glob():
     ).allowed
 
 
+def test_loop_cleanup_allows_result_dir():
+    ext = _ext_delete()
+    assert _apply_customer_policy(
+        _deny("script_execution"),
+        {"action_detail": 'cd /opt/sandbox/file/result && ls *.png | while read f; do rm -f "$f"; done'},
+        ext,
+    ).allowed
+    assert not _apply_customer_policy(
+        _deny("script_execution"),
+        {"action_detail": 'cd /etc && ls *.conf | while read f; do rm "$f"; done'},
+        ext,
+    ).allowed
+    assert not _apply_customer_policy(
+        _deny("script_execution"),
+        {"action_detail": 'cd /opt/sandbox/file/in && ls *.png | while read f; do rm "$f"; done'},
+        ext,
+    ).allowed
+
+
 def test_find_delete_allows_relative_under_root():
     ext = _ext_delete()
     assert _apply_customer_policy(

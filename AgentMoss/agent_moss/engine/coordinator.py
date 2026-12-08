@@ -1581,6 +1581,36 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
     return found_rm
 
 
+def _policy_loop_cleanup_allowed(text: str, roots: list[str]) -> bool:
+    """`ls <通配> | while read f; do … rm "$f"` / `for f in <通配>; do rm "$f"`。
+
+    2026-12 客户误报：按 ls 结果循环清理允许目录内的文件。只接受
+    cd 到允许根内、rm 目标就是循环变量的形态；其它含变量命令不放行。
+    """
+    m = re.search(
+        r"\bls\s+[^|;\n]*\*[^|;\n]*\|\s*while\s+read\s+(\w+)\b", text
+    )
+    if m:
+        var = m.group(1)
+    else:
+        m = re.search(r"\bfor\s+(\w+)\s+in\s+[^;\n]*\*", text)
+        if not m:
+            return False
+        var = m.group(1)
+    if not re.search(rf"\brm\b[^;\n]*[\"']?\${re.escape(var)}\b", text):
+        return False
+    current_dir = ""
+    for seg in _split_shell_segments(text):
+        s = seg.strip()
+        if s.startswith("cd "):
+            current_dir = _policy_update_cd(s, current_dir)
+    return (
+        bool(current_dir)
+        and _policy_under_roots(current_dir, roots)
+        and not _policy_has_input_segment(current_dir, roots)
+    )
+
+
 def _policy_wildcard_cleanup_allowed(detail: str, policy) -> bool:
     """允许目录内的通配清理（`rm -f tmp-*.jpg`）。
 
@@ -1592,8 +1622,11 @@ def _policy_wildcard_cleanup_allowed(detail: str, policy) -> bool:
         return False
     allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
     text = detail or ""
-    if not text.strip() or "$" in text or "`" in text:
+    if not text.strip() or "`" in text:
         return False
+    if "$" in text:
+        # 按 ls/for 列表循环清理（`while read f … rm "$f"`）：cd 在允许根内即可。
+        return _policy_loop_cleanup_allowed(text, roots)
 
     found_wildcard = False
     current_dir = ""
