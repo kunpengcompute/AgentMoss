@@ -1921,10 +1921,13 @@ def _strip_literal_text_segments(action_detail: str) -> str:
             ):
                 _wi += 1
         fw = words[_wi].lower() if _wi < len(words) else ""
+        # `./node_modules/.bin/agent-browser eval "<js>"` 也要识别：按 basename
+        # 判断命令词（2026-12 客户误报，路径前缀的 agent-browser）。
+        fw_base = fw.rsplit("/", 1)[-1]
         # `agent-browser eval "<js>"`：引号内是浏览器端 JS 代码（正则/字符串里的
         # `/`、`fetch('/auth/...')`），不是 shell 路径/命令（2026-12 客户误报）。
         _ab_eval = (
-            fw == "agent-browser"
+            fw_base == "agent-browser"
             and _wi + 1 < len(words)
             and words[_wi + 1].lower() == "eval"
         )

@@ -1610,6 +1610,11 @@ def _action_category(
     # 先剥 `/dev/null` 重定向：`2>/dev/null` 是丢弃输出，不是写文件
     # （否则 `git log --format=... 2>/dev/null` 被当覆盖写 → 意图误报）。
     text = _DEVNULL_REDIRECT_RE.sub("", action_detail_raw or "")
+    # heredoc 正文（含解释器 heredoc 的 Python/JS 代码）不是 shell 命令段：
+    # 正文里的 `del`/`rm` 词不应参与意图动作类别判定（2026-12 客户误报：
+    # python heredoc 处理 XML 被判「读取→删除」）。正文里的真实危险由
+    # L1/L2 脚本内容分析独立拦截。
+    text = _HEREDOC_BODY_RE.sub("__heredoc__\n", text)
     # 引号内的 `>`（awk 的 `NR>1`、正则 `.*?</tag>`、XML 属性）不是重定向。
     # 先把带引号的真实重定向目标摘成裸路径，再剥其余引号内容做重定向判定。
     _redirect_norm = re.sub(
