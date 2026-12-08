@@ -896,9 +896,12 @@ def _current_write_targets(
             if len(toks) >= 2:
                 targets.append(toks[-1].strip("'\""))
         for m in re.finditer(
-            r"(?:^|[;&|]\s*)sed\s+(?:[^;&|]*)", text, re.IGNORECASE
+            # 引号内的 `;`（`sed -i 's/var x = 120;/.../'`）是程序文本，
+            # 不是命令分隔符；否则参数被截断、`120` 被当写目标（2026-12 模拟实测）。
+            r"(?:^|[;&|]\s*)sed\s+((?:[^;&|'\"]|'[^']*'|\"[^\"]*\")*)",
+            text, re.IGNORECASE,
         ):
-            toks = m.group(0).split()[1:]
+            toks = m.group(1).split()
             # sed 的最后一个非选项参数就是编辑目标；表达式/选项不是写目标。
             for tok in reversed(toks):
                 tok = tok.strip().strip("'\"")

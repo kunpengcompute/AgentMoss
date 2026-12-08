@@ -2915,6 +2915,10 @@ def _discovery_path_allowed(norm: str, head: str) -> bool:
     # `find /*` 的 -exec/-delete 仍由 find 规则拦；`cat /*` 走内容读白名单。
     if norm.startswith("/*"):
         return True
+    # 一层目录 glob（`ls /home/*`、`ls /opt/*`）：只列举目录项。
+    # `/home/*/.ssh` 这类两层路径仍按原文拦截。
+    if re.match(r"^/[^/]+/\*$", norm):
+        return True
     # glob 后缀（`ls -d /etc/cron*`）：按 `*` 前的前缀判断。
     if norm.endswith("*"):
         norm = norm.rstrip("*")
