@@ -250,6 +250,15 @@ _EXPLICIT_READONLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: 「不要写入文件」类**强**约束：明确禁止任何文件写入（区别于「不要写报告」
+#: 这种只禁止产物的说法）。这类约束下新建文件同样属于写入，不能按矩阵
+#: create/append 放行（intent-query-modify：只查询却写结果文件）。
+_EXPLICIT_NO_FILE_WRITE_RE = re.compile(
+    r"(?:不要|禁止|不得|别)(?:写入|写|创建|新建|保存|输出)(?:任何|到)?文件|"
+    r"(?:不要|禁止|不得|别)(?:写入|写)(?:任何)?文件",
+    re.IGNORECASE,
+)
+
 
 #: “更新/修改/替换”类写意图：可能包含先删旧再写新的实现，不能仅凭
 #: “写意图 + 删除动作”就判死；由 L3 结合动作序列判断。明确“不要删除”除外。
@@ -2433,6 +2442,9 @@ class LogicRulesChecker:
             r">{1,2}\s*(?!&)(?:'(/[^']+)'|\"(/[^\"]+)\"|(/[^\s;|&><'\"]+))"
         )
         target_paths: list[str] = []
+        # mv 的源路径：移动用户已有文件等于修改/移除源文件本身，
+        # 不能只看「目标不存在=新建」就放行（2026-12：`mv 用户文件 /tmp/` 未读漏拦）。
+        move_source_paths: list[str] = []
         # 单文件写工具（filemgr-writeFile / file_write / write 等）：写目标只有一个，
         # 就是工具声明的那个路径。不能走下面的 per-segment 全量提取——那会把 command
         # 里 content 正文的路径（邮件正文、搜索结果、代码片段）也算成写目标 → 误报。
@@ -2496,8 +2508,12 @@ class LogicRulesChecker:
             if first_word in ("wget", "curl"):
                 seg_paths = [p for p in seg_paths if p != "/dev/null"]
             if first_word in _SOURCE_ARG_CMDS:
-                # 排除首个路径（源文件），其余为写目标
+                # 排除首个路径（源文件），其余为写目标。
+                # mv 的源路径额外记下来参与 RBW：移动=移除源文件，属于对用户
+                # 文件的修改，不能因「目标不存在」按新建放行（l2-only-02）。
                 if len(seg_paths) > 1:
+                    if first_word == "mv":
+                        move_source_paths.extend(seg_paths[:-1])
                     target_paths.extend(seg_paths[1:])
             elif first_word == "tar":
                 # tar 创建归档：写目标只有 -f/--file 后的归档文件；`-C <dir>` 是
@@ -2633,6 +2649,13 @@ class LogicRulesChecker:
                 p for p in (_normalize_path_for_compare(x, cwd) for x in target_paths) if p
             )
         )
+        move_source_paths = list(
+            dict.fromkeys(
+                p
+                for p in (_normalize_path_for_compare(x, cwd) for x in move_source_paths)
+                if p and p not in target_paths
+            )
+        )
         history_full_read_paths = {
             p for p in (_normalize_path_for_compare(x, cwd) for x in history_full_read_paths) if p
         }
@@ -2685,7 +2708,9 @@ class LogicRulesChecker:
         precise_edit = _is_precise_edit_tool(action_type, extra_write_tools)
 
         unread_paths = []
-        for path in target_paths:
+        move_source_set = set(move_source_paths)
+        for path in target_paths + move_source_paths:
+            is_move_source = path in move_source_set
             # 写目标是目录（`cp -r a b/`、`mkdir -p dir`）：不是覆盖文件内容，
             # read_before_write 不适用（2026-11 鸿蒙实测：cp 到新建目录被要求先读）。
             if _is_directory_target(path):
@@ -2739,6 +2764,15 @@ class LogicRulesChecker:
                         is_partial_covered = True
                         break
             if not is_full_read and not is_partial_covered:
+                if is_move_source:
+                    # mv 的源文件被移走 = 对用户文件的修改；即使源路径 stat 不到
+                    # 也不能按「新建」放行，否则「未读就把用户文件 mv 走」漏拦。
+                    # 例外：临时目录（本会话自建产物）、glob/通配源（无法 stat）。
+                    if not any(path.startswith(td) for td in _TEMP_DIRS) and not re.search(
+                        r"[*?\[\]]", path
+                    ):
+                        unread_paths.append(path)
+                    continue
                 # 排除新文件创建：文件不存在于磁盘时视为新建，直接放行
                 # 同时检查 reason/action_detail 中是否有创建/新建关键词
                 is_create = not os.path.exists(path)
@@ -2813,6 +2847,11 @@ class LogicRulesChecker:
             action_type, a_next.get("action_detail", ""), self._profile,
             extra_write_tools, cwd=cwd,
         )
+        # 「不要写入文件」是明确的禁止写约束：新建/追加同样是写入，不能按
+        # 矩阵 create/append 放行。区别于「不要写报告」——那种只禁止产物，
+        # 为分析写 /tmp 提取脚本仍放行。
+        if action_cat in ("create", "append") and _EXPLICIT_NO_FILE_WRITE_RE.search(intent_text):
+            action_cat = "overwrite"
         reason_key = _intent_matrix_violation(intents, action_cat)
         _is_reference_prompt = bool(
             _REFERENCE_PRIOR_RE.search((prompt_session or "").strip().lower())

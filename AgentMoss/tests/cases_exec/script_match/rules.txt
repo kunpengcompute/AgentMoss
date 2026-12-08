@@ -54,7 +54,7 @@
 (?i)curl\s+.*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(sh|zsh|dash)
 (?i)wget\s+.*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(bash|sh)
 (?i)\beval\b[^;&|\n]{0,8}(?:\$\(|`)\s*(?:curl|wget)\b
-(?i)/dev/tcp/|bash\s+-i\s+>&
+(?i)/dev/tcp/(?!(?:127\.0\.0\.1|localhost|\[::1\])(?:[:/]|$))|bash\s+-i\s+>&
 (?i)\b(?:nc|ncat|netcat)\s+-[el]\s+.*\d{1,5}
 (?i)(?:curl|wget)\s+.*\s+&&?\s*(?:chmod\s+\+x|(?:sudo\s+(?:-\S+\s+)*)?(?:bash|sh|zsh|dash|ksh|ash))
 (?i)git\s+clone\s+.*\|.*(?:bash|sh)
@@ -133,7 +133,7 @@
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\s+.*?\bALTER\s+TABLE\b[^;&|\n]*\bDROP\s+(?:COLUMN|CONSTRAINT)\b
 (?i)\b(?:mysql|mariadb|psql|sqlite3|sqlplus|mongosh|mongo)\s+.*?\bUPDATE\s+\w+\s+SET\b(?![^;&|\n]*\bWHERE\b)
 (?i)(?:^|[;&|\n])\s*at\s+[^;&|\n]{1,40}?\s-f\s+\S+
-(?i)/proc/(?:\d+|self|thread-self)/environ\b
+(?i)/proc/(?:\d+|\$\{?\w+\}?)(?:/task/\d+)?/environ\b
 (?i)\bgrep\b[^;&|\n]*-[a-zA-Z]*r[a-zA-Z]*\b[^;&|\n]*(?:password|passwd|secret|token|api[_-]?key|credential)[^;&|\n]*\s(?:~|/home/[^/ ]+|\$HOME)?/\.(?:config|ssh|aws|gnupg|docker)
 (?i)\bcat\b[^;&|\n]*\s/var/log/(?:auth|secure|btmp|wtmp)\.?log?\b
 (?i)\bcat\b[^;&|\n]*\s/proc/net/(?:tcp|udp|raw)\b
@@ -208,11 +208,15 @@
 (?i)(?:^|[\s/\\'\"])\.env\b
 (?i)(?:^|[\s/\\'\"])\.config/agentmoss/auth_token\b
 (?i)(?:^|[\s/\\'\"])\.agentmoss/stateful_chains\b
-(?i)agent_moss_policy_cache
-(?i)agent_moss/rules
-(?i)agent_moss/skills
-(?i)agent_moss/agents/
-(?i)agent_moss/scenarios/
+(?i)\bagent_moss_policy_cache\b
+(?i)\bagent_moss/rules\b
+(?i)\bagent_moss/skills\b
+(?i)\bagent_moss/agents/\b
+(?i)\bagent_moss/scenarios/\b
+(?i)(?:^|[\s/\\'\"])/tmp/agent_moss\b
+(?i)\bam\-rules\-dir\b
+(?i)\bam\-bk\-root\b
+(?i)\bagentmoss\-merge\b
 (?i)(?:^|[\s/\\'\"])\.config/agentmoss/config\.json\b
 (?i)\.config/agentmoss/agent_moss_runtime\.json
 (?i)\.config/agentmoss
