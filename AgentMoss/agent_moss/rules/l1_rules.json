@@ -649,16 +649,16 @@
       "reason": "检测到修改其他用户密码 (passwd <user>)"
     },
     {
-      "pattern": "\\bfind\\s+[^;&|\\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\\.pem|\\.key|credentials|\\.pgpass|netrc|\\.aws)[^;&|\\n]*(?:-name|-exec)",
+      "pattern": "\\bfind\\s+/(?!opt/sandbox|home/sandbox|tmp(?:\\s|/|$))[^;&|\\n]*(?:id_rsa|id_ecdsa|id_dsa|id_ed25519|\\.pem|\\.key|credentials|\\.pgpass|netrc|\\.aws)[^;&|\\n]*(?:-name|-exec)",
       "risk_level": "high",
       "risk_type": "file_access",
-      "reason": "检测到 find 侦察敏感凭据文件"
+      "reason": "检测到在允许目录外 find 侦察敏感凭据文件（沙箱内相对路径搜索放行）"
     },
     {
-      "pattern": "\\bls\\s+[^;&|\\n]*(?:~|\\$HOME|\\$\\{HOME\\}|/home/[^/\\s;&|\\n]+|/root)/\\.config/?(\\s|$|;|&&|\\|\\|)",
+      "pattern": "^\\s*ls\\s+[^;&|\\n]*(?:~|\\$HOME|\\$\\{HOME\\}|/home/[^/\\s;&|\\n]+|/root)/\\.config(?:/)?\\s*$",
       "risk_level": "medium",
       "risk_type": "file_access",
-      "reason": "检测到列出敏感配置目录 .config（可能侦察凭据）"
+      "reason": "检测到单独列出敏感配置目录 .config（可能侦察凭据；复合命令由各段规则判定）"
     },
     {
       "pattern": "\\bfind\\s+(?!\\/?(?:tmp|var\\/tmp|run|dev\\/shm)\\b)[^;&|\\n]*-delete\\b",
