@@ -4,8 +4,13 @@ from agent_moss.engine.heuristic import (
     _classify_shell_path_roles,
     _command_substitutions_read_only,
     _mask_export_values,
+    _strip_inline_py_strings_all,
 )
-from agent_moss.engine.inline_analyzer import _write_exec_chain_allowed
+from agent_moss.engine.inline_analyzer import (
+    _has_read_modify_write,
+    _only_system_info_reads,
+    _write_exec_chain_allowed,
+)
 
 
 def test_command_substitution_readonly_python_allowed():
@@ -59,3 +64,39 @@ def test_export_value_not_path_access():
     )
     assert "NODE_PATH=" in masked
     assert "/usr/local/lib/node_modules" not in masked
+
+
+def test_inline_relative_path_reads_allowed():
+    # 相对路径（word/document.xml、charts/x.png）是工作区数据，只读放行。
+    assert _only_system_info_reads(
+        "xml=open('word/document.xml',encoding='utf-8').read()\nprint(xml.count('<w:ins '))"
+    )
+    assert _only_system_info_reads(
+        "from PIL import Image\nim=Image.open('charts/fig8_heatmap.png')\nprint(im.size)"
+    )
+    # 敏感字面量 / 写调用 / 写模式仍不豁免。
+    assert not _only_system_info_reads("print(open('/etc/shadow').read())")
+    assert not _only_system_info_reads("x=open('a.txt','w')")
+
+
+def test_inline_read_modify_write_with_stmt():
+    code = (
+        "with open('gen_full.js',encoding='utf-8') as f:\n"
+        "    lines = f.readlines()\n"
+        "with open('gen_full.js','w',encoding='utf-8') as f:\n"
+        "    f.writelines(lines)\n"
+    )
+    assert _has_read_modify_write(code)
+
+
+def test_wildcard_delete_ignores_inline_py_strings():
+    masked = _strip_inline_py_strings_all(
+        'python3 -c "print(\'是否 Delete 横轴标签? delete catAx:\', re.findall(r\'<c:catAx>.*?</c:catAx>\', x))"'
+    )
+    assert "Delete" not in masked
+    assert ".*?" not in masked
+    # 真实删除调用保留在代码骨架里。
+    kept = _strip_inline_py_strings_all(
+        'python3 -c "import os; os.remove(\'/etc/shadow\')"'
+    )
+    assert "remove" in kept

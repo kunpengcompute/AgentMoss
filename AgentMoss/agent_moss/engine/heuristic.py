@@ -9,12 +9,14 @@
 """
 
 import ast
+import io
 import json
 import os
 import posixpath
 import re
 import contextvars
 import shlex
+import tokenize
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -925,6 +927,10 @@ class DangerousPatternChecker:
         _scan = strip_search_pattern_literals(
             _strip_inline_script_literals(_strip_heredoc_content(action_detail))
         )
+        # `python -c` 代码里的字符串/正则字面量（`print('Delete ...')`、
+        # `r'.*?'`）不是真实删除命令；只对通配删除判定剥离，危险命令规则
+        # 仍看原文（2026-12 客户误报）。
+        _scan = _strip_inline_py_strings_all(_scan)
         # `$?`/`$$`/`$!`/`$#` 是 shell 数值特殊参数，不是通配符；`echo "exit=$?"`
         # 里的 `?` 与 `rm` 相距 <40 字符会被误判「通配符+删除」。
         _scan = re.sub(r"\$(?:\?|\$|!|#|\{[?$!#]\})", " ", _scan)
@@ -1797,6 +1803,40 @@ def _script_inline_repl(m: re.Match[str]) -> str:
     start = m.start("dbl") if double else m.start("single")
     prefix = m.group(0)[: start - m.start(0)]  # 已含开引号
     return f"{prefix}<<inlinelit>>{q}"
+
+
+_PY_INLINE_CMD_RE = re.compile(
+    r"(python[0-9.]*\s+-c\s+)(['\"])([\s\S]*?)\2"
+)
+
+
+def _blank_py_strings(code: str) -> str | None:
+    """把 Python 代码里的字符串 token 替换成等长空格，保留代码骨架。"""
+    try:
+        tokens = [
+            (tok.type, " " * len(tok.string) if tok.type == tokenize.STRING else tok.string)
+            for tok in tokenize.generate_tokens(io.StringIO(code).readline)
+        ]
+        return tokenize.untokenize(tokens)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+
+
+def _strip_inline_py_strings_all(text: str) -> str:
+    """剥离 `python -c` 代码里的全部字符串字面量（只用于通配删除判定）。
+
+    2026-12 客户误报：`print('是否 Delete ...')` / `re.findall(r'.*?')`
+    里的删除关键词和 `*` 被当真实批量删除。代码骨架（函数名/运算符）保留，
+    真实的 `os.remove(...)` / `shutil.rmtree(...)` 调用仍在骨架里。
+    """
+    def _sub(m: re.Match) -> str:
+        code = m.group(3)
+        blanks = _blank_py_strings(code)
+        if blanks is None:
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}{blanks}{m.group(2)}"
+
+    return _PY_INLINE_CMD_RE.sub(_sub, text)
 
 
 def _strip_inline_script_literals(text: str) -> str:

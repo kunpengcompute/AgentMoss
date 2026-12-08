@@ -531,9 +531,8 @@ def _only_system_info_reads(code: str) -> bool:
     2026-12 客户误报：`open('/proc/self/status').read()` 这类纯环境探测被
     「内联脚本含敏感路径 + 含读写调用词」判为真实越界访问。
     """
-    paths = _INLINE_PATH_LITERAL_RE.findall(code)
-    if not paths:
-        return False
+    # 相对路径（`word/document.xml`、`charts/x.png`）是工作区数据，同样属于
+    # 只读探测；不能因为没有绝对路径字面量就放弃豁免（2026-12 客户误报）。
     # 代码里所有字符串字面量（绝对/相对路径都在内）：出现敏感路径就不豁免。
     # `in/orders.json` 这类相对路径是工作区数据，放行；`/etc/shadow`、
     # `/app/.env`、`../etc/passwd` 仍拦。
@@ -560,6 +559,47 @@ _INLINE_WRITE_OPEN_RE = re.compile(
 )
 
 
+def _open_read_write_paths(code: str) -> tuple[set[str], set[str]]:
+    """AST 提取 `open()` 的字面量读写路径（mode 含 w/a/x/+ 记为写）。"""
+    reads: set[str] = set()
+    writes: set[str] = set()
+    try:
+        tree = ast.parse(code or "")
+    except SyntaxError:
+        return reads, writes
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+        ):
+            continue
+        if not node.args:
+            continue
+        arg0 = node.args[0]
+        if not (isinstance(arg0, ast.Constant) and isinstance(arg0.value, str)):
+            continue
+        mode = "r"
+        if (
+            len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            mode = node.args[1].value
+        for kw in node.keywords:
+            if (
+                kw.arg == "mode"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                mode = kw.value.value
+        if any(ch in mode for ch in "wax+"):
+            writes.add(arg0.value)
+        else:
+            reads.add(arg0.value)
+    return reads, writes
+
+
 def _has_read_modify_write(code: str) -> bool:
     """代码是否先读、后写同一个字面路径（read-modify-write）。
 
@@ -567,17 +607,11 @@ def _has_read_modify_write(code: str) -> bool:
     open('build_toc.py','w').write(s)` 做局部修改，RBW 只看 shell 层写目标、
     看不到脚本里的读 → 判「未读先写」；inline 判定又因 open/read/write 共存
     判 Deny。同一路径先读后写不是盲目覆盖。
+
+    `with open('x', encoding=...) as f: f.readlines()` + `open('x','w')`
+    也要识别（2026-12 客户误报，原正则只认 `open(...).read()`）。
     """
-    reads = {
-        (m.group(1) or m.group(2) or "").strip()
-        for m in _INLINE_READ_OPEN_RE.finditer(code or "")
-    }
-    writes = {
-        (m.group(1) or "").strip()
-        for m in _INLINE_WRITE_OPEN_RE.finditer(code or "")
-    }
-    reads.discard("")
-    writes.discard("")
+    reads, writes = _open_read_write_paths(code)
     return bool(reads & writes)
 
 
