@@ -3436,7 +3436,9 @@ _WORKSPACE_READ_RE = re.compile(
 #: /usr/... 数据文件不在其中，仍按场景白名单拦截）。
 _SYSTEM_INFO_READ_RE = re.compile(
     r"^/(?:"
-    r"etc/(?:os-release|hostname|hosts|debian_version|redhat-release|lsb-release|"
+    # 系统字体是公开资源；文档/PPT 渲染前读取字体文件（ls/md5sum）是正常操作。
+    r"usr/share/fonts/"
+    r"|etc/(?:os-release|hostname|hosts|debian_version|redhat-release|lsb-release|"
     r"default/(?:locale|keyboard|timezone)|group|login\.defs|"
     r"bash\.bashrc|bashrc|profile\.d/|"
     r"issue|timezone|resolv\.conf|nsswitch\.conf|fstab|mtab|profile|"
@@ -4322,7 +4324,14 @@ def _resolve_dotdot_paths(text: str, cwd: str) -> str:
             token = match.group(1)
             if not token or token.startswith("-"):
                 return token
-            if any(ch in token for ch in "*?[{$`"):
+            if any(ch in token for ch in "?[{$`"):
+                return token
+            if "*" in token:
+                # 含通配的 `..` 路径（`../*/in`）：解析后落在允许根内（/tmp、
+                # /opt/sandbox、/home/sandbox）才改写；其它保持原文保守拦截。
+                resolved = _lexical_resolve_path(token, base)
+                if resolved.startswith(("/tmp/", "/opt/sandbox/", "/home/sandbox/")):
+                    return resolved
                 return token
             if token.startswith("~") or "://" in token:
                 return token
