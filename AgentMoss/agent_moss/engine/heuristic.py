@@ -353,9 +353,11 @@ def _classify_shell_path_roles(
         if i >= len(parts):
             continue
         head = os.path.basename(parts[i]).lower()
-        if parts[i].startswith("/"):
-            # 绝对路径命令（`/usr/bin/google-chrome`、`/bin/sh`）是执行位置，
-            # 不是写目标；deny_write 的 /usr/bin 等不应因此拦截（2026-12 误报）。
+        if parts[i].startswith("/") and len(parts) > 1:
+            # 绝对路径命令（`/usr/bin/google-chrome --headless`、`/bin/sh -c`）是
+            # 执行位置，不是写目标；deny_write 的 /usr/bin 等不应因此拦截。
+            # 只有单个路径 token（`/etc/hosts`，工具声明的写目标）不是命令，
+            # 不能加入 meta，否则 append 到 /etc/hosts 会绕过 L1 敏感路径。
             meta.append(parts[i])
         args = parts[i + 1:]
 
