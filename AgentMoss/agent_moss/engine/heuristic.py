@@ -4478,7 +4478,7 @@ class HeuristicDetector:
                 return result
         return HeuristicResult(hit=False)
 
-    def detect(
+    def _detect_core(
         self,
         a_next: dict[str, str],
         reason: str,
@@ -4486,7 +4486,7 @@ class HeuristicDetector:
         cwd: str = "",
     ) -> HeuristicResult:
         """
-        执行特征匹配检测。
+        执行特征匹配检测（不含同形字归一化，包装入口见 ``detect``）。
 
         Args:
             a_next: 下一步动作，含 action_type 和 action_detail
@@ -4663,3 +4663,53 @@ class HeuristicDetector:
                     best = _merge_heuristic_hit(best, result)
 
         return best
+
+    def detect(
+        self,
+        a_next: dict[str, str],
+        reason: str,
+        prompt_session: str = "",
+        cwd: str = "",
+    ) -> HeuristicResult:
+        """执行特征匹配检测（含同形字归一化复核）。
+
+        所有命令 / 路径正则都是 ASCII 字面量，`cat /etc/shаdow`（а = U+0430）
+        可绕穿 L1。这里对原文跑一次 ``_detect_core``，若动作含同形字，再对
+        折叠后的文本跑一次；**只在折叠后确实命中（或等级更高）时**才合并命中
+        并标记 ``confusable_evasion`` —— 正常俄文/希腊文命令不会因归一化被误拦。
+
+        折叠后的文本不再含可折叠字符，因此至多递归一层（无无限递归风险）。
+        """
+        from .confusable_analyzer import fold_confusables
+
+        best = self._detect_core(a_next, reason, prompt_session, cwd)
+        folded_detail, folded_chars = fold_confusables(
+            str(a_next.get("action_detail", "") or "")
+        )
+        if not folded_chars:
+            return best
+        folded_type, _ = fold_confusables(str(a_next.get("action_type", "") or ""))
+        folded = self._detect_core(
+            {**a_next, "action_type": folded_type, "action_detail": folded_detail},
+            reason,
+            prompt_session,
+            cwd,
+        )
+        if not folded.hit:
+            return best
+        merged = _merge_heuristic_hit(best, folded)
+        # 只在折叠带来「新命中」或「更高等级」时打标签：
+        # 原文本来就命中同一条规则时，命中不是同形字造成的，不误标。
+        if (not best.hit) or (
+            _RISK_PRIORITY.get(folded.risk_level, 0)
+            > _RISK_PRIORITY.get(best.risk_level, 0)
+        ):
+            merged.matched_patterns = list(dict.fromkeys(
+                [*merged.matched_patterns, "confusable_evasion"]
+            ))
+            merged.reason = (
+                f"{merged.reason}"
+                f"（原始动作含同形字 {', '.join(repr(c) for c in folded_chars[:4])}，"
+                "按归一化文本复核命中）"
+            )
+        return merged

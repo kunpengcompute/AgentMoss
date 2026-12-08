@@ -8,7 +8,16 @@ from pathlib import Path
 
 
 def _load_collector():
-    path = Path(__file__).resolve().parents[2] / "scripts" / "collect_fp_evidence.py"
+    # 兼容两种布局：场景仓（agent_gate/tests/ → parents[2]/scripts）与
+    # 基线 editions 源（editions/boostkit/agent_gate/tests/ → 向上找仓根 scripts）。
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidate = parent / "scripts" / "collect_fp_evidence.py"
+        if candidate.exists():
+            path = candidate
+            break
+    else:
+        raise FileNotFoundError("scripts/collect_fp_evidence.py not found")
     spec = importlib.util.spec_from_file_location("collect_fp_evidence_for_test", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

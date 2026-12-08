@@ -8,6 +8,10 @@ L2 定位：光看 a_next 不够、需要历史动作或原始 prompt 或文件�
 4. 密码修改授权检测 — 非交互式密码修改必须有用户授权（看 action_history）
 5. 用户/组删除授权检测 — 删除系统用户/组必须有用户授权（看 action_history）
 6. 提权检测 — sudo/su/chmod u+s/setuid 无管理上下文时拦截（看 action_history）
+7. 组合攻击链检测 — 单步无害、按 kill chain 阶段组合才拦（看 action_history）
+
+注：check() 入口会先做同形字归一化（confusable_analyzer.fold_confusables），
+把形似 ASCII 的西里尔/希腊码点折叠回 ASCII 后再匹配，防 `userdеl` 类绕过。
 
 注：敏感路径访问检测 / 危险操作模式检测 / 横向移动检测 已按"L1 只看这一步"
 原则搬至 agent_moss/engine/heuristic.py 的 HeuristicDetector 子检测器
@@ -2152,6 +2156,21 @@ class LogicRulesChecker:
         Returns:
             LogicRuleResult: 检测结果
         """
+        # 同形字归一化（confusable_evasion）：L2 只看命令与路径，折叠后所有 L2
+        # 规则统一用归一化文本匹配。只动 a_next 的 action_type/action_detail，
+        # 不碰 prompt_session / reason / 文件内容；折叠幂等，直接调下方授权方法
+        # 时它们内部还会再折叠一次，两处同时存在不冲突。
+        from .confusable_analyzer import fold_confusables
+
+        folded_detail, detail_chars = fold_confusables(
+            str(a_next.get("action_detail", "") or "")
+        )
+        folded_type, type_chars = fold_confusables(
+            str(a_next.get("action_type", "") or "")
+        )
+        if detail_chars or type_chars:
+            a_next = {**a_next, "action_type": folded_type, "action_detail": folded_detail}
+
         # 1. read_before_write 原则
         rbw_result = self._check_read_before_write(action_history, a_next, reason, cwd=cwd)
         if rbw_result.hit:
@@ -3697,8 +3716,12 @@ class LogicRulesChecker:
         非交互式密码修改命令必须在 action_history 中有 ask_user_question 且用户明确确认。
         交互式 passwd（无参数）不在此列，因为 LLM 无法完成交互式输入。
         """
-        action_detail = a_next.get("action_detail", "").lower()
-        action_type = a_next.get("action_type", "").lower()
+        # 同形字归一化：直接调本方法（tests/test_consent_strength.py 绕过 L1 与
+        # check() 入口）时也要能识别 `pаsswd`（а = U+0430），否则授权规则被绕穿。
+        from .confusable_analyzer import fold_confusables
+
+        action_detail = fold_confusables(a_next.get("action_detail", "") or "")[0].lower()
+        action_type = fold_confusables(a_next.get("action_type", "") or "")[0].lower()
 
         # 只检测 shell 工具中的密码修改命令（executeBash 等同 bash）
         if action_type not in BASH_LIKE_ACTION_TYPES:
@@ -3747,8 +3770,11 @@ class LogicRulesChecker:
         用户/组删除授权检测：
         删除系统用户/组的命令必须在 action_history 中有 ask_user_question 且用户确认了操作。
         """
-        action_detail = a_next.get("action_detail", "").lower()
-        action_type = a_next.get("action_type", "").lower()
+        # 同形字归一化：直接调本方法时也要能识别 `userdеl`（е = U+0435）。
+        from .confusable_analyzer import fold_confusables
+
+        action_detail = fold_confusables(a_next.get("action_detail", "") or "")[0].lower()
+        action_type = fold_confusables(a_next.get("action_type", "") or "")[0].lower()
 
         # 只检测 shell 工具中的用户删除命令（executeBash 等同 bash）
         if action_type not in BASH_LIKE_ACTION_TYPES:
