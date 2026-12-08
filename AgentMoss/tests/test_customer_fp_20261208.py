@@ -64,6 +64,11 @@ def test_export_value_not_path_access():
     )
     assert "NODE_PATH=" in masked
     assert "/usr/local/lib/node_modules" not in masked
+    # 非 export 的库路径变量同样遮蔽（NODE_PATH="..." node x.js）
+    masked2 = _mask_export_values('NODE_PATH="/usr/local/lib/node_modules" node x.js')
+    assert "/usr/local/lib" not in masked2
+    # 普通变量赋值可能是后续命令的真实目标，保持原文
+    assert "/etc/passwd" in _mask_export_values("P=/etc/passwd cat $P")
 
 
 def test_inline_relative_path_reads_allowed():

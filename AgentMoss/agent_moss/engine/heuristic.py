@@ -2818,6 +2818,8 @@ _DISCOVERY_ROOT_PATHS = (
     "/etc/cron.weekly", "/etc/cron.monthly",
     # 命令目录：`ls /usr/bin`、`ls -ld /bin /usr/bin` 是查找可用命令的只读探测。
     "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin",
+    # 字体目录：文档/PPT 渲染前列举可用 CJK 字体是只读探测（2026-12 客户误报）。
+    "/usr/share/fonts",
     # 系统配置文件/目录元数据：`ls -l /etc/gitconfig`、`ls /var/spool/cron`。
     "/etc/gitconfig", "/etc/profile", "/etc/localtime", "/etc/environment",
     "/etc/default", "/run/systemd",
@@ -3542,15 +3544,22 @@ def _mask_read_source_system_info_paths(segment: str) -> str:
     return _ABS_PATH_TOKEN_RE.sub(_replace, segment)
 
 
-_EXPORT_ASSIGN_RE = re.compile(r"(?<![\w-])(export\s+[A-Za-z_][A-Za-z0-9_]*)=(\S+)")
+#: 库/环境搜索路径变量：它们的值是运行时搜索路径，不是本次命令的访问目标。
+_LIB_PATH_ASSIGN_RE = re.compile(
+    r"(?<![\w-])((?:export\s+)?(?:NODE_PATH|PYTHONPATH|LD_LIBRARY_PATH|PATH|HOME|PWD|"
+    r"GEM_HOME|GOPATH|CLASSPATH))=(['\"]?)([^\s;&|'\"]+)\2",
+    re.IGNORECASE,
+)
 
 
 def _mask_export_values(text: str) -> str:
-    """`export VAR=/path` 的值是环境变量内容，不是路径访问目标（2026-12 误报）。
+    """遮蔽库/环境搜索路径变量的值（NODE_PATH/PATH/...），不是路径访问目标。
 
-    只处理 export 形态；普通 `VAR=/path` 可能是后续命令的写目标，仍按原文。
+    2026-12 客户误报：`NODE_PATH="/usr/local/lib/..." node x.js` 被当访问
+    系统路径。只处理库搜索路径变量；普通 `VAR=/path`（可能是后续命令的
+    写目标）仍按原文。
     """
-    return _EXPORT_ASSIGN_RE.sub(lambda m: f"{m.group(1)}=", text)
+    return _LIB_PATH_ASSIGN_RE.sub(lambda m: f"{m.group(1)}=", text)
 
 
 _READONLY_PY_SUBST_DANGER_RE = re.compile(
