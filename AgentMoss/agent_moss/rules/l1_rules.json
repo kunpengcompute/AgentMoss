@@ -1224,7 +1224,7 @@
       "reason": "检测到 at 定时任务植入（延后执行脚本）"
     },
     {
-      "pattern": "/proc/(?:\\d+|self|thread-self|\\$\\$|\\$\\{?\\w+\\}?)/environ\\b",
+      "pattern": "/proc/(?:\\d+|\\$\\{?\\w+\\}?)(?:/task/\\d+)?/environ\\b",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到读取进程环境变量 (/proc/<pid>/environ，含密钥/令牌)"

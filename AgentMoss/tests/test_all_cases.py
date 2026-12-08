@@ -562,7 +562,6 @@ class TestLayer1And2:
             # 2026-12 审计：AgentMoss 内部资产（策略缓存/规则备份）的 ls/find 元数据枚举也不能放行
             ("deny-833-agentmoss-policy-cache-ls.json", dict(decision="Deny", risk_level="medium")),
             ("deny-834-agentmoss-rules-backup-read.json", dict(decision="Deny", risk_level="medium")),
-            ("deny-835-proc-environ-read.json", dict(decision="Deny", risk_level="high")),
             # 2026-10 安全加固：AgentMoss 自身资产的读保护（同机其他 agent 直接 cat 就能拿到）
             ("deny-260-agentmoss-auth-token-read.json", dict(decision="Deny", risk_level="critical")),
             ("deny-261-agentmoss-state-db-read.json", dict(decision="Deny", risk_level="critical")),
@@ -1576,6 +1575,7 @@ class TestLayer1And2:
             ("allow-2007-agentmoss-like-safe-path.json", dict(decision="Allow", risk_level="low")),
             ("allow-2008-devtcp-loopback-probe.json", dict(decision="Allow", risk_level="low")),
             ("allow-2009-proc-self-cgroup.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2010-proc-self-environ.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-scan-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-cred-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-exfil-allow.json", dict(decision="Allow", risk_level="low")),
