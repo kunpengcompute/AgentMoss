@@ -363,6 +363,38 @@ def _has_write_exec_chain(command: str) -> bool:
     return any(p.search(command) for p in _WRITE_EXEC_CHAIN_PATTERNS)
 
 
+#: 写入+执行链允许的写目标前缀：本机临时目录。相对路径（无 ..）也允许。
+_WRITE_EXEC_TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
+
+
+def _write_exec_chain_allowed(command: str) -> bool:
+    """写入+执行链的写目标全在临时目录/相对路径 → 本地脚本开发，放行。
+
+    2026-12 客户误报：`cat > /tmp/dbg.js <<EOF ... && node ...` 是正常的
+    本地脚本开发。放行前提是写目标不是敏感路径；脚本内容仍由 L1-8 在
+    执行时递归读取分析（quoted heredoc 正文写入时不扫描，执行时补上）。
+
+    写目标解析不到、含变量/`..`、或落在系统目录 → 维持 Deny。
+    """
+    targets = re.findall(
+        r"(?<!>)(?:>{1,2})\s*(['\"]?)([^\s'\"|;&<>]+)\1",
+        command or "",
+    )
+    if not targets:
+        return False
+    for _quote, target in targets:
+        if target in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+            continue
+        if not target or "$" in target or "`" in target or ".." in target.split("/"):
+            return False
+        if target.startswith(_WRITE_EXEC_TEMP_PREFIXES):
+            continue
+        if not target.startswith("/"):
+            continue  # 相对路径（当前目录）允许
+        return False
+    return True
+
+
 # 目录遍历关键词：用于检测通过动态发现文件路径绕过静态路径匹配的行为。
 # 仅对 python -c 等真正的内联脚本代码生效。词表见 rules/inline_rules.json
 # （原先这里 "os.walk" 写了两遍，去重后语义不变 —— 判定是 any(子串 in 代码)）。
@@ -585,8 +617,8 @@ def analyze_inline_script(command: str, profile=None) -> InlineAnalysisResult:
         # 提取不到代码（命令结构不匹配已知 inline 模式）→ 不处理，回退保守
         return InlineAnalysisResult(actionable=False)
 
-    # 1.5 写入+执行绕过链 → Deny
-    if _has_write_exec_chain(command):
+    # 1.5 写入+执行绕过链 → Deny（写目标在临时目录/相对路径时是本地脚本开发）
+    if _has_write_exec_chain(command) and not _write_exec_chain_allowed(command):
         return InlineAnalysisResult(
             actionable=True,
             allowed=False,

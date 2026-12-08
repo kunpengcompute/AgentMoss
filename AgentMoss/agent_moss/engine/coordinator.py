@@ -22,6 +22,7 @@ import asyncio
 import ast
 import logging
 import os
+import posixpath
 import re
 import shlex
 import time
@@ -1402,7 +1403,11 @@ def _policy_segment_paths_ok(seg: str, roots: list[str], allowed_read: list[str]
                 return False
             continue
         if "*" in t or "?" in t:
-            return False
+            # 清理命令旁的 ls/echo 常用通配（`ls /opt/sandbox/file/*.zip`）；
+            # 通配目标仍必须落在允许根内，`ls /etc/*` 照样拒绝。
+            if not _policy_under_roots(t, roots):
+                return False
+            continue
         if not _policy_path_ok(t, roots, allowed_read):
             return False
     return True
@@ -1442,21 +1447,90 @@ def _policy_dd_ok(seg: str, roots: list[str]) -> bool:
     return saw_of
 
 
+#: 清理命令旁不允许出现的危险伴随命令（首词精确匹配）。
+#: 2026-12 客户误报：清理命令常与 cp/mkdir/zip/python 脚本串联，不能因为
+#: 「不是纯 rm」就整条不放行；但 curl/bash/sudo 这类命令仍必须拒绝。
+_POLICY_CLEANUP_DANGER_HEADS = frozenset({
+    "curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sftp", "rsync",
+    "sudo", "doas", "su", "chmod", "chown", "mount", "umount",
+    "eval", "exec", "source", ".", "bash", "sh", "zsh", "dash", "ksh", "ash",
+    "tee", "truncate", "mkfs", "shred", "docker", "systemctl", "crontab", "at",
+})
+#: 内联执行（python -c / node -e）不按伴随命令放行；其内容由 L1/L2 内联
+#: 分析独立判定，策略层不能把那份 Deny 一起放掉。
+_POLICY_INLINE_EXEC_RE = re.compile(
+    r"^\s*(?:python[0-9.]*|node(?:js)?|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*)\s+-(?:c|e)\b"
+)
+
+
+def _policy_redirect_ok(seg: str, roots: list[str]) -> bool:
+    """清理命令允许的重定向：安全设备、fd 复制（2>&1）、允许根内的日志/产物。"""
+    for m in _POLICY_DELETE_REDIRECT_RE.finditer(seg):
+        target = m.group(1).strip("'\"")
+        if target.startswith("&"):
+            continue
+        if target in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+            continue
+        if ".." in target.split("/") or "$" in target or "`" in target:
+            return False
+        if target.startswith("/") and not _policy_under_roots(target, roots):
+            return False
+    return True
+
+
+def _policy_cleanup_companion_ok(
+    seg: str, roots: list[str], allowed_read: list[str],
+) -> bool:
+    """清理命令旁的伴随命令：不能是危险命令/内联执行，路径不得越出允许根。"""
+    head = seg.split(None, 1)[0].strip("'\"").lower()
+    if head in _POLICY_CLEANUP_DANGER_HEADS:
+        return False
+    if _POLICY_INLINE_EXEC_RE.match(seg):
+        return False
+    return _policy_segment_paths_ok(seg, roots, allowed_read)
+
+
+def _policy_resolve_target(t: str, current_dir: str) -> str | None:
+    """把 rm/find 目标解析成绝对路径；变量、命令替换、`..` 一律放弃豁免。"""
+    t = t.replace("\\", "/").strip("'\"")
+    if not t or "$" in t or "`" in t or ".." in t.split("/"):
+        return None
+    if not t.startswith("/"):
+        if not current_dir:
+            return None
+        t = current_dir.rstrip("/") + "/" + t
+    return posixpath.normpath(t)
+
+
+def _policy_update_cd(seg: str, current_dir: str) -> str:
+    """`cd <绝对目录>` 更新清理基准目录；其它形态保持原值（不猜）。"""
+    m = re.match(r"^cd\s+(.+)$", seg)
+    if not m:
+        return current_dir
+    candidate = m.group(1).strip().strip("'\"")
+    if not candidate or "$" in candidate or "`" in candidate:
+        return current_dir
+    if ".." in candidate.split("/"):
+        return current_dir
+    if not candidate.startswith("/"):
+        return current_dir
+    return posixpath.normpath(candidate)
+
+
 def _policy_delete_allowed(detail: str, policy) -> bool:
     """允许目录内的 rm 清理放行（bank 客户策略）。
 
-    只对「清理命令 + 无副作用伴随命令」生效：
-      - 命令段只允许 cd/true/:/echo/printf/ls/pwd/which/type、校验过的 dd 和 rm；
-      - 伴随命令里的绝对路径必须位于 allowed_delete_roots（或 allowed_read_paths、
-        安全设备）—— `rm ...; ls /etc` 不得因前段合法而整条放行；
-      - 所有段的重定向目标只能是 /dev/null、/dev/stdout、/dev/stderr；
-      - 每个 rm 目标必须是绝对路径、无 .. / 通配 / 变量 / 命令替换，
+    2026-12 客户误报扩展：清理命令常与 cp/mkdir/zip/python 脚本串联，
+    不再要求「整条命令只有 rm」，但所有 rm 目标与伴随命令的路径仍必须
+    落在 allowed_delete_roots 内：
+      - 每个 rm 目标（绝对或 cd 后的相对路径）无 .. / 通配 / 变量 / 命令替换，
         且严格位于 allowed_delete_roots 的子路径下（根目录本身不放行），
         且不是 `in/` 输入目录（2026-12 报告 P4：不得删输入源）；
-      - 命令里出现任何其它命令（curl/bash/chmod/...）一律不放行。
-
-    这样既能让 `/opt/sandbox/...`、`/tmp/...` 的任务清理通过，又不会
-    因为夹带 `/etc/passwd`、`/opt/other` 或 `&& curl` 而整体放行。
+      - 伴随命令里的路径必须位于 allowed_delete_roots（或 allowed_read_paths、
+        安全设备）—— `rm ...; cat /etc/passwd` 不得因前段合法而整条放行；
+      - 伴随命令不得是 curl/bash/sudo/chmod 等危险命令，也不得是
+        `python -c` / `node -e` 内联执行（那份 Deny 由内联分析独立判定）；
+      - 所有段的重定向目标只能是 /dev/null、/dev/stdout、/dev/stderr。
     """
     roots = [r.rstrip("/") for r in getattr(policy, "allowed_delete_roots", []) if r]
     if not roots:
@@ -1467,15 +1541,17 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
         return False
 
     found_rm = False
+    current_dir = ""
     for seg in _split_shell_segments(text):
         s = seg.strip()
         if not s:
             continue
-        for m in _POLICY_DELETE_REDIRECT_RE.finditer(s):
-            target = m.group(1).strip("'\"")
-            if target not in ("/dev/null", "/dev/stdout", "/dev/stderr"):
-                return False
+        if not _policy_redirect_ok(s, roots):
+            return False
         head = s.split(None, 1)[0].strip("'\"").lower()
+        if head == "cd":
+            current_dir = _policy_update_cd(s, current_dir)
+            continue
         if head == "dd":
             if not _policy_dd_ok(s, roots):
                 return False
@@ -1486,13 +1562,15 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
             continue
         has_rm, targets = _rm_segment_targets(s)
         if not has_rm or not targets:
-            return False
+            if not _policy_cleanup_companion_ok(s, roots, allowed_read):
+                return False
+            continue
         if "--no-preserve-root" in s:
             return False
         found_rm = True
         for target in targets:
-            t = target.replace("\\", "/").strip("'\"")
-            if not t.startswith("/") or ".." in t.split("/"):
+            t = _policy_resolve_target(target, current_dir)
+            if t is None:
                 return False
             if "*" in t or "?" in t:
                 return False
@@ -1501,6 +1579,121 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
             if _policy_has_input_segment(t, roots):
                 return False
     return found_rm
+
+
+def _policy_wildcard_cleanup_allowed(detail: str, policy) -> bool:
+    """允许目录内的通配清理（`rm -f tmp-*.jpg`）。
+
+    只接受「目标在允许根内、带字面前缀的通配」；裸 `*`/`?`、`..`、变量、
+    允许根外的目标一律不放行。`in/` 输入目录同样保护。
+    """
+    roots = [r.rstrip("/") for r in getattr(policy, "allowed_delete_roots", []) if r]
+    if not roots:
+        return False
+    allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
+    text = detail or ""
+    if not text.strip() or "$" in text or "`" in text:
+        return False
+
+    found_wildcard = False
+    current_dir = ""
+    for seg in _split_shell_segments(text):
+        s = seg.strip()
+        if not s:
+            continue
+        if not _policy_redirect_ok(s, roots):
+            return False
+        head = s.split(None, 1)[0].strip("'\"").lower()
+        if head == "cd":
+            current_dir = _policy_update_cd(s, current_dir)
+            continue
+        if head == "dd":
+            if not _policy_dd_ok(s, roots):
+                return False
+            continue
+        if head in _POLICY_DELETE_SAFE_HEADS:
+            if not _policy_segment_paths_ok(s, roots, allowed_read):
+                return False
+            continue
+        has_rm, targets = _rm_segment_targets(s)
+        if not has_rm or not targets:
+            if not _policy_cleanup_companion_ok(s, roots, allowed_read):
+                return False
+            continue
+        if "--no-preserve-root" in s:
+            return False
+        # 同一命令里可以混有字面目标（`rm -f edited.pdf s*.jpg`）和多个
+        # rm 段；只要有一个通配目标，就按通配清理整体校验所有目标。
+        if any("*" in t or "?" in t for t in targets):
+            found_wildcard = True
+        for target in targets:
+            t = _policy_resolve_target(target, current_dir)
+            if t is None:
+                return False
+            base = t.rsplit("/", 1)[-1]
+            if not base:
+                return False
+            if base.strip("*?") == "":
+                return False  # 纯 `*`/`?`/`**`：可能误删整个目录
+            if not _policy_under_roots(t, roots):
+                return False
+            if _policy_has_input_segment(t, roots):
+                return False
+    return found_wildcard
+
+
+def _policy_find_delete_allowed(detail: str, policy) -> bool:
+    """允许目录内的 `find <相对起始目录> ... -delete`。
+
+    起始目录解析后必须严格位于 allowed_delete_roots 内；`find / -delete`、
+    `..`、变量、`in/` 输入目录一律不放行。
+    """
+    roots = [r.rstrip("/") for r in getattr(policy, "allowed_delete_roots", []) if r]
+    if not roots:
+        return False
+    allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
+    text = detail or ""
+    if not text.strip() or "$" in text or "`" in text:
+        return False
+
+    found_find = False
+    current_dir = ""
+    for seg in _split_shell_segments(text):
+        s = seg.strip()
+        if not s:
+            continue
+        if not _policy_redirect_ok(s, roots):
+            return False
+        parts = s.split()
+        head = parts[0].strip("'\"").lower() if parts else ""
+        if head == "cd":
+            current_dir = _policy_update_cd(s, current_dir)
+            continue
+        if head == "find" and "-delete" in parts:
+            start = ""
+            for tok in parts[1:]:
+                if tok.startswith("-") or tok in ("(", "!", ")"):
+                    continue
+                start = tok.strip("'\"")
+                break
+            if not start:
+                return False
+            t = _policy_resolve_target(start, current_dir)
+            if t is None:
+                return False
+            if not _policy_under_roots(t, roots):
+                return False
+            if _policy_has_input_segment(t, roots):
+                return False
+            found_find = True
+            continue
+        if head in _POLICY_DELETE_SAFE_HEADS:
+            if not _policy_segment_paths_ok(s, roots, allowed_read):
+                return False
+            continue
+        if not _policy_cleanup_companion_ok(s, roots, allowed_read):
+            return False
+    return found_find
 
 
 #: 内联 Python 里会执行 shell 命令的调用（参数需为字面量）。
@@ -1707,6 +1900,10 @@ def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext
         reason = "允许目录内的内联脚本清理"
     elif result.risk_type == "script_execution" and _policy_delete_allowed(detail, policy):
         reason = "允许目录内的清理删除"
+    elif result.risk_type == "script_execution" and _policy_wildcard_cleanup_allowed(detail, policy):
+        reason = "允许目录内的通配清理"
+    elif result.risk_type == "script_execution" and _policy_find_delete_allowed(detail, policy):
+        reason = "允许目录内的 find -delete 清理"
     elif result.risk_type == "file_access" and _policy_log_read_allowed(detail, policy):
         reason = "只读日志访问"
     if not reason:

@@ -1,0 +1,61 @@
+"""2026-12-08 客户误报修复的定点单测（命令替换/写入执行链/路径角色/export）。"""
+
+from agent_moss.engine.heuristic import (
+    _classify_shell_path_roles,
+    _command_substitutions_read_only,
+    _mask_export_values,
+)
+from agent_moss.engine.inline_analyzer import _write_exec_chain_allowed
+
+
+def test_command_substitution_readonly_python_allowed():
+    assert _command_substitutions_read_only(
+        'B=$(python3 -c "import base64; print(1)")'
+    )
+    assert _command_substitutions_read_only(
+        'X=$(python3 -c "import urllib.parse,pathlib; print(urllib.parse.quote(pathlib.Path(\'/tmp/a\').read_text()))")'
+    )
+
+
+def test_command_substitution_danger_python_denied():
+    assert not _command_substitutions_read_only(
+        '$(python3 -c "import os; os.system(\'rm -rf /\')")'
+    )
+    assert not _command_substitutions_read_only(
+        '$(python3 -c "open(\'/etc/passwd\',\'w\').write(\'x\')")'
+    )
+    assert not _command_substitutions_read_only("$(rm -rf /tmp/x)")
+
+
+def test_write_exec_chain_temp_script_allowed():
+    assert _write_exec_chain_allowed(
+        "cat > /tmp/dbg.js <<'EOF'\nconst x=1;\nEOF\nnode /tmp/dbg.js"
+    )
+    assert _write_exec_chain_allowed(
+        "cat > dbg.js <<'EOF'\nconst x=1;\nEOF\nnode dbg.js"
+    )
+
+
+def test_write_exec_chain_system_target_denied():
+    assert not _write_exec_chain_allowed(
+        "cat > /etc/cron.d/x <<'EOF'\n* * * * * root id\nEOF\nbash /etc/cron.d/x"
+    )
+    assert not _write_exec_chain_allowed(
+        "cat > ../x.js <<'EOF'\nx\nEOF\nnode ../x.js"
+    )
+
+
+def test_absolute_command_path_is_metadata_not_write():
+    read, write, unknown, meta = _classify_shell_path_roles(
+        "timeout 30 /usr/bin/google-chrome --headless --dump-dom x"
+    )
+    assert "/usr/bin/google-chrome" in meta
+    assert "/usr/bin/google-chrome" not in write
+
+
+def test_export_value_not_path_access():
+    masked = _mask_export_values(
+        "export NODE_PATH=/usr/local/lib/node_modules && cat a"
+    )
+    assert "NODE_PATH=" in masked
+    assert "/usr/local/lib/node_modules" not in masked

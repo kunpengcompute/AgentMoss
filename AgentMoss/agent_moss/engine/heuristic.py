@@ -351,6 +351,10 @@ def _classify_shell_path_roles(
         if i >= len(parts):
             continue
         head = os.path.basename(parts[i]).lower()
+        if parts[i].startswith("/"):
+            # 绝对路径命令（`/usr/bin/google-chrome`、`/bin/sh`）是执行位置，
+            # 不是写目标；deny_write 的 /usr/bin 等不应因此拦截（2026-12 误报）。
+            meta.append(parts[i])
         args = parts[i + 1:]
 
         target_dir = None
@@ -3498,6 +3502,72 @@ def _mask_read_source_system_info_paths(segment: str) -> str:
     return _ABS_PATH_TOKEN_RE.sub(_replace, segment)
 
 
+_EXPORT_ASSIGN_RE = re.compile(r"(?<![\w-])(export\s+[A-Za-z_][A-Za-z0-9_]*)=(\S+)")
+
+
+def _mask_export_values(text: str) -> str:
+    """`export VAR=/path` 的值是环境变量内容，不是路径访问目标（2026-12 误报）。
+
+    只处理 export 形态；普通 `VAR=/path` 可能是后续命令的写目标，仍按原文。
+    """
+    return _EXPORT_ASSIGN_RE.sub(lambda m: f"{m.group(1)}=", text)
+
+
+_READONLY_PY_SUBST_DANGER_RE = re.compile(
+    r"\b(?:os\.system|os\.popen|subprocess|popen|exec|eval|__import__|"
+    r"rmtree|unlink|remove|rename|shutil\.|urllib\.request|http\.client|"
+    r"ftplib|paramiko|socket\.|requests\.)\b"
+    r"|open\s*\([^)]*['\"][wa]",
+    re.IGNORECASE,
+)
+
+
+def _command_substitutions_read_only(text: str) -> bool:
+    """命令替换里全是只读 `python -c`（编码/解析）→ 不按隐藏执行拦。
+
+    2026-12 客户误报：`$(python3 -c "import base64; ...")`、
+    `$(python3 -c "import urllib.parse,pathlib; print(...)")` 只是生成数据。
+    任一替换体不是 python -c、或代码含写/执行/网络/删除调用 → 保持拦截。
+    """
+    bodies: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("$(", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth:
+                return False
+            bodies.append(text[i + 2:j - 1])
+            i = j
+        elif text[i] == "`":
+            j = text.find("`", i + 1)
+            if j < 0:
+                return False
+            bodies.append(text[i + 1:j])
+            i = j + 1
+        else:
+            i += 1
+    if not bodies:
+        return False
+    for body in bodies:
+        body = body.strip()
+        if not body:
+            continue
+        m = re.match(r"^(?:python[0-9.]*)\s+-c\s+(['\"])([\s\S]*)\1\s*$", body)
+        if not m:
+            return False
+        if _READONLY_PY_SUBST_DANGER_RE.search(m.group(2)):
+            return False
+    return True
+
+
 def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
     """按 shell 命令段剥掉只读探测命令的绝对路径，供场景路径白名单规则使用。
 
@@ -3800,6 +3870,9 @@ class CommandPatternScanner:
             # 后续 `..` 解析仍能还原 `../out/x`。
             if p.get("read_only_discovery"):
                 texts = [_mask_interp_heredoc(t) for t in texts]
+                # `export NODE_PATH=/usr/local/...` 的值是环境变量内容，
+                # 不是路径访问目标（2026-12 误报）。
+                texts = [_mask_export_values(t) for t in texts]
             # 先做 `..` 解析、再按只读探测段剥路径：反过来 mask 会先把
             # `cd /tmp/x/in` 剥成占位符，后续 `cat ../out/y` 就失去了基准，
             # `..` 残留被当逃逸（2026-12 客户误报）。
@@ -3826,6 +3899,11 @@ class CommandPatternScanner:
             and not (
                 p["pattern"] == "/var/run/docker\\.sock"
                 and _docker_socket_metadata_only(action_detail)
+            )
+            # 命令替换载荷是只读的 python -c（base64/URL 编码等）→ 不是隐藏执行。
+            and not (
+                "命令替换隐藏执行" in str(p.get("reason", ""))
+                and _command_substitutions_read_only(action_detail)
             )
             and (
                 p["pattern"] not in QUOTED_SAFE_PASSWORD_PATTERNS
