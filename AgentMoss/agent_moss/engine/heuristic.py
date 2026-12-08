@@ -3427,7 +3427,10 @@ _METADATA_ONLY_HEADS = frozenset({
 
 #: 内容读取命令允许读取的「工作区/客户允许目录」：任务自身的数据与产物。
 _WORKSPACE_READ_RE = re.compile(
-    r"^/(?:workspace|app|data|srv|tmp|out|in|opt/sandbox|home/sandbox)(?:/|$)",
+    r"^/(?:workspace|app|data|srv|tmp|out|in|opt/sandbox|home/sandbox"
+    # 全局 npm 包：任务需要确认/读取全局依赖（package.json、源码）时放行只读；
+    # 写仍由场景路径规则拦，.npmrc/.env 等凭据仍由敏感路径规则拦。
+    r"|usr/local/lib/node_modules|usr/lib/node_modules)(?:/|$)",
     re.IGNORECASE,
 )
 
