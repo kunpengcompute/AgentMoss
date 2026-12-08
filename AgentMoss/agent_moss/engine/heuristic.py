@@ -1910,6 +1910,16 @@ def _strip_literal_text_segments(action_detail: str) -> str:
         _wi = 0
         while _wi < len(words) and words[_wi].lower() in ("do", "then", "else", "elif", "{"):
             _wi += 1
+        # 包装命令（`timeout 45 agent-browser eval`、`sudo echo`、`env A=1 cmd`）：
+        # 段首词要跳到真实命令，否则 agent-browser eval 的 JS 参数不会被剥离。
+        while _wi < len(words) and words[_wi].lower() in (
+            "sudo", "doas", "time", "env", "nohup", "command", "exec", "timeout",
+        ):
+            _wi += 1
+            while _wi < len(words) and (
+                words[_wi].startswith("-") or words[_wi].isdigit() or "=" in words[_wi]
+            ):
+                _wi += 1
         fw = words[_wi].lower() if _wi < len(words) else ""
         # `agent-browser eval "<js>"`：引号内是浏览器端 JS 代码（正则/字符串里的
         # `/`、`fetch('/auth/...')`），不是 shell 路径/命令（2026-12 客户误报）。
@@ -1918,6 +1928,28 @@ def _strip_literal_text_segments(action_detail: str) -> str:
             and _wi + 1 < len(words)
             and words[_wi + 1].lower() == "eval"
         )
+        if _ab_eval:
+            # JS 代码可含嵌套引号（`'\''` 转义），简单引号正则会剥不干净；
+            # 用 shlex 解析后把 eval 参数整体替换为占位符，保留管道/重定向后的
+            # 只读命令（管道后是解释器时 has_exec_bypass_chain 已提前不剥）。
+            try:
+                ab_parts = shlex.split(seg)
+            except ValueError:
+                ab_parts = None
+            if ab_parts and len(ab_parts) >= 3:
+                suffix = ""
+                for _k in range(2, len(ab_parts)):
+                    if ab_parts[_k] in ("|", "&&", "||", ";", "&"):
+                        suffix = " " + " ".join(ab_parts[_k:])
+                        break
+                result_parts.append(f"agent-browser eval __js__{suffix}")
+                continue
+            # shlex 失败（JS 代码被截断/引号不匹配）：整段 eval 参数替换为占位符。
+            # 写脚本+执行/管道喂解释器的绕过链已由 has_exec_bypass_chain 提前拦下。
+            result_parts.append(
+                re.sub(r"^([\s\S]*?\bagent-browser\s+eval)\b[\s\S]*", r"\1 __js__", seg)
+            )
+            continue
         if fw in ("echo", "printf") or _ab_eval:
             # NEW-FP-Q（M21）：先剥 $() 内 python -c 纯输出（echo $(python3 -c 'print(1)')），
             # 否则下面的引号剥离只剥掉代码引号、$(python3 -c ) 骨架残留仍被 A51 命中；

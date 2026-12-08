@@ -103,6 +103,16 @@ def test_agent_browser_eval_literals_stripped():
         'agent-browser eval "fetch(\'/auth/static/x.js\')"'
     )
     assert "/auth/static/x.js" not in out
+    # 包装命令（timeout/sudo）后面同样识别
+    out2 = _strip_literal_text_segments(
+        'timeout 45 agent-browser eval "fetch(\'/apis/x\')"'
+    )
+    assert "/apis/x" not in out2
+    # 引号/代码被截断时整体替换参数
+    out3 = _strip_literal_text_segments(
+        'agent-browser eval "var x=\'/etc/passwd'
+    )
+    assert "/etc/passwd" not in out3
 
 
 def test_bank_path_rule_ignores_glob_and_url_slashes():
