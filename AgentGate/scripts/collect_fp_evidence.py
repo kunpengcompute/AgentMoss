@@ -46,7 +46,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCRIPT_VERSION = "1.1"
+SCRIPT_VERSION = "1.2"
 BANK_NOTE = """\
 bank 场景的关键约束（来自 scenarios/bank/rules.json，包内已带快照）：
 - 只允许写/删/改 /home/sandbox、/opt/sandbox、/tmp；
@@ -842,12 +842,16 @@ def build_select(tc_cols: set[str], sess_cols: set[str], agent_cols: set[str],
     return f"SELECT {', '.join(fields)} FROM tool_calls tc{joins}"
 
 
-def row_to_deny(row: sqlite3.Row, max_detail: int) -> dict:
+def row_to_deny(row: sqlite3.Row, max_detail: int, *,
+                history: int = 10, prompt_limited: bool = False) -> dict:
     moss = json_load(row["moss_response"], {}) if "moss_response" in row.keys() else {}
+    if not isinstance(moss, dict):
+        moss = {}
     detail, truncated = clip_bytes(row["action_detail"], max_detail)
     reason = row["reason"] or ""
-    reason_full = (moss.get("reason") if isinstance(moss, dict) else "") or reason
+    reason_full = moss.get("reason") or reason
     layers = json_load(row["violated_layers"], [])
+    seq = int(row["seq"] or 0)
     return {
         "tool_call_id": row["id"],
         "session_id": row["session_id"],
@@ -877,6 +881,17 @@ def row_to_deny(row: sqlite3.Row, max_detail: int) -> dict:
         "session_cwd": row["session_cwd"],
         "os_type": row["os_type"],
         "session_created_at": row["session_created_at"],
+        # 分析便利字段：让 agent 不用重复解析 moss_response。
+        "source": moss.get("source") or "",
+        "policy": moss.get("policy") or "",
+        "violated_policy": moss.get("violated_policy") or [],
+        "l3_outcome": moss.get("l3_outcome") or "",
+        "evidence": moss.get("evidence") or [],
+        "rule_hint": moss.get("rule_hint") or "",
+        # 数据完整性标记：提醒 agent 不要假设更长历史/多轮 prompt。
+        "context_window": history,
+        "context_limited": max(0, seq - 1) > history,
+        "prompt_limited": bool(prompt_limited),
     }
 
 
@@ -1128,7 +1143,7 @@ def write_analyze_prompt(path: Path, versions: dict, has_prompts: bool) -> None:
 你拿到的是一个证据包，不是全量日志。请只根据包内数据判断每条 Deny 是否误报。
 
 ## 输入文件
-- `denials.jsonl`：每条一行，字段含 `tool_call_id / session_id / seq / action_detail / decision / risk_type / risk_level / violated_layers / reason_full / moss_response / user_prompt / storage_degraded / detail_truncated`
+- `denials.jsonl`：每条一行，字段含 `tool_call_id / session_id / seq / action_detail / decision / risk_type / risk_level / violated_layers / reason_full / moss_response / source / policy / violated_policy / l3_outcome / evidence / rule_hint / user_prompt / storage_degraded / detail_truncated / context_window / context_limited / prompt_limited`
 - `context.jsonl`：同一 session 中每条 Deny 之前的最多 N 条动作，按 `session_id, seq` 排序；用于还原 action_history
 - `prompts.jsonl`：同一 session 的多轮 user prompt（来自 sessionlog；没有时回退到 sessions.user_prompt）
 - `rules_snapshot/`：采集时的规则快照，bank 约束以 `rules_snapshot/scenarios/bank/rules.json` 为准
@@ -1193,7 +1208,8 @@ def main() -> int:
     ap.add_argument("--since", default="30d", help="起始时间：30d/7d/24h/2026-12-01/all，默认 30d")
     ap.add_argument("--until", default="", help="结束时间（可选）")
     ap.add_argument("--max-denials", type=int, default=5000, help="最多导出多少条 Deny；0=不限")
-    ap.add_argument("--history", type=int, default=5, help="每条 Deny 带多少条前序动作，默认 5")
+    ap.add_argument("--history", type=int, default=10,
+                    help="每条 Deny 带多少条前序动作，默认 10（FP 分析建议 >=10）")
     ap.add_argument("--max-context-calls", type=int, default=200, help="每个 session 最多上下文条数")
     ap.add_argument("--max-detail-bytes", type=int, default=65536, help="单条 action_detail 最大字节；0=不限")
     ap.add_argument("--max-prompt-bytes", type=int, default=8192, help="单条 prompt 最大字节")
@@ -1287,8 +1303,18 @@ def main() -> int:
     if args.max_denials > 0:
         sql += " LIMIT ?"
         query_params.append(args.max_denials)
+    # sessionlog 不可用时，每条 Deny 都只有 sessions.user_prompt 这一条初始 prompt；
+    # 写入单条记录，避免分析 agent 把“没有多轮授权”误当成“用户没授权”。
+    sessionlog_available = sessionlog_dir.is_dir() and not args.no_sessionlog
+    prompt_limited = not sessionlog_available
     # 逐行处理，避免 5000 条 × 1MB 的原始行一次性进内存
-    denials = [row_to_deny(r, args.max_detail_bytes) for r in con.execute(sql, query_params)]
+    denials = [
+        row_to_deny(
+            r, args.max_detail_bytes,
+            history=args.history, prompt_limited=prompt_limited,
+        )
+        for r in con.execute(sql, query_params)
+    ]
 
     # 每个 Deny session 的上下文：取每条 Deny 前 history 条，去重
     deny_by_session: dict[str, list[int]] = {}
@@ -1360,6 +1386,9 @@ def main() -> int:
                         if args.max_denials > 0 and len(denials) + len(archive_denials) >= args.max_denials:
                             break
                         detail, truncated = clip_bytes(r.get("action_detail"), args.max_detail_bytes)
+                        moss = json_load(r.get("moss_response"), {})
+                        if not isinstance(moss, dict):
+                            moss = {}
                         archive_denials.append({
                             "tool_call_id": r.get("id"),
                             "session_id": r.get("session_id"),
@@ -1378,13 +1407,22 @@ def main() -> int:
                             "reason_full": r.get("reason"),
                             "confidence": r.get("confidence"),
                             "analysis_duration_ms": r.get("analysis_duration_ms"),
-                            "moss_response": json_load(r.get("moss_response"), {}),
+                            "moss_response": moss,
                             "storage_degraded": int(r.get("storage_degraded") or 0),
                             "detail_truncated": truncated,
                             "called_at": called,
                             "agent_type": "", "agent_version": "", "hostname": "",
                             "user_prompt": "", "session_cwd": "", "os_type": "",
                             "session_created_at": "", "archive": True,
+                            "source": moss.get("source") or "",
+                            "policy": moss.get("policy") or "",
+                            "violated_policy": moss.get("violated_policy") or [],
+                            "l3_outcome": moss.get("l3_outcome") or "",
+                            "evidence": moss.get("evidence") or [],
+                            "rule_hint": moss.get("rule_hint") or "",
+                            "context_window": 0,
+                            "context_limited": True,
+                            "prompt_limited": True,
                         })
             except OSError:
                 continue
@@ -1430,6 +1468,8 @@ def main() -> int:
     write_start_here(work / "START_HERE.md")
     degraded = sum(1 for d in all_denials if d.get("storage_degraded"))
     truncated = sum(1 for d in all_denials if d.get("detail_truncated"))
+    context_limited_count = sum(1 for d in all_denials if d.get("context_limited"))
+    prompt_limited_count = sum(1 for d in all_denials if d.get("prompt_limited"))
     manifest = {
         "bundle": bundle_name,
         "script": "collect_fp_evidence.py",
@@ -1451,6 +1491,8 @@ def main() -> int:
         "prompts": len(prompts),
         "degraded": degraded,
         "detail_truncated": truncated,
+        "context_limited": context_limited_count,
+        "prompt_limited": prompt_limited_count,
         "max_denials": args.max_denials,
         "max_detail_bytes": args.max_detail_bytes,
         "history": args.history,
@@ -1485,6 +1527,7 @@ def main() -> int:
     print(f"Deny: {len(all_denials)} 条（热库 {len(denials)}，归档 {len(archive_denials)}）；"
           f"上下文 {len(context)} 条；prompt {len(prompts)} 条；规则 {len(copied_rules)} 个")
     print(f"截断: {truncated} 条；降级记录: {degraded} 条")
+    print(f"上下文受限: {context_limited_count} 条；prompt 受限: {prompt_limited_count} 条")
     print_summary(summary)
     if args.max_denials > 0 and total_deny > args.max_denials:
         print(f"注意：时间范围内共有 {total_deny} 条 Deny，本次只导出前 {args.max_denials} 条；"

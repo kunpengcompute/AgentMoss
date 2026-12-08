@@ -37,6 +37,20 @@
 
 不要假设场景一定是 bank。场景和客户策略以 manifest、`analyze_prompt.md`、`rules_snapshot/scenarios/*/rules.json` 为准。
 
+如果 `<WHEEL_OR_SOURCE_DIR>` 为空、不存在或只有部分源码：
+- 仍然必须完成 1338 条分类；
+- `source_available=false`；
+- `source_location`、`source_evidence`、`patch_proposal`、`regression_test` 留空；
+- 不能因为没有源码就把记录标成 `insufficient_data`，也不能编造源码位置；
+- 报告里必须写明“本次未提供源码，源码修复需二次分析”。
+
+策略优先级（必须按顺序）：
+1. `rules_snapshot/scenarios/*/rules.json` 中明确写出的允许/禁止路径、`policy`、`disabled_*` 优先；
+2. `analyze_prompt.md` 和场景说明只用于补充解释，不能覆盖第 1 条；
+3. 如果场景规则明确写“三目录之外一律禁止读写”，那么白名单外的只读系统信息也先按 `customer_constraint` 处理，并在 findings 标 `policy_ambiguous=true`，不要直接归 `engine_fp`；
+4. 如果场景规则明确把只读系统信息加入 `allowed_read_paths`，才是 `engine_fp`；
+5. 规则与说明冲突、无法确定客户意图时：分类保守处理，`policy_ambiguous=true`，并在报告中单列“需客户确认”，不要硬判。
+
 完整性校验：
 
 - `expected_count = manifest.denials`（manifest 缺失时用 `denials.jsonl` 实际行数）；
@@ -78,7 +92,13 @@
 - `formal_verification`：
   * 必须读 `moss_response.violation_chain` 和 `violation_graph`；
   * 链/图里有足够跨 session 证据才判；
-  * 关键节点被隐藏或缺失：`insufficient_data`，不要猜。
+  * 关键节点被隐藏或缺失，但**当前命令自身**已经独立违反场景策略或内置敏感规则：按当前命令判 `correct_deny` 或 `customer_constraint`，同时注明链节点缺失；
+  * 当前命令本身只是只读系统探查、且链节点全部隐藏：`insufficient_data`，不要猜。
+
+内置敏感路径优先判真实风险：
+- `/etc/sudoers`、`/etc/passwd`、`/etc/shadow`、`/proc/*/environ`、`/proc/self/environ`、SSH 私钥、凭据文件；
+- AgentMoss 自身 `agent_moss/rules`、`agent_moss/skills`、`policy_cache`、规则/skill 备份路径（如 `am-rules-dir-*`、`am-bk-root`、`agentmoss-merge-*`）；
+- 即使本次触发是 bank 路径误匹配，只要实质访问了上述内容，优先 `correct_deny`，不要按 `engine_fp` 放行。
 - `service_unavailable`、`gateway_unavailable`、连接失败：`operational_failure`，不是 `engine_fp`。
 - `privilege_escalation` / `persistence` / `resource_exhaustion`：按命令和场景策略判断，真实危险则 `correct_deny`。
 - L3：以 `manifest.summary`、`moss_response.l3_outcome` 或 `versions` 中的实际字段为准；没有 L3 数据就不要编造 L3 结论。
@@ -129,8 +149,12 @@
   "fix_group": "...",
   "source_location": "...",
   "source_evidence": "...",
+  "source_available": true,
   "source_unverified": false,
   "version_match": "true|false|unknown",
+  "context_limited": false,
+  "prompt_limited": false,
+  "policy_ambiguous": false,
   "root_cause": "...",
   "patch_proposal": "...",
   "regression_test": "...",
@@ -142,8 +166,11 @@
 
 - `rule_hint` 只能来自 `reason_full`、`moss_response` 或 `rules_snapshot`；找不到就留空，禁止编造规则 ID。
 - `fix_group` 同一类误报使用同一个稳定 ID。
-- `engine_fp` 必须尽量填 `source_location`、`source_evidence`、`patch_proposal`、`regression_test`。
-- 定位不到就 `source_unverified=true`，不能编造。
+- `source_available`：本次是否提供了源码；没有源码时填 false，`source_location`/`source_evidence`/`patch_proposal`/`regression_test` 留空，分类照做。
+- `source_unverified`：有源码但定位不到、版本不匹配或代码被编译时填 true，不能编造。
+- `context_limited` / `prompt_limited`：从 `denials.jsonl` 原样带入；为 true 时不能假设更早历史或多轮授权。
+- `policy_ambiguous`：场景规则与说明冲突、客户意图不明确时填 true，并优先按保守分类处理。
+- `engine_fp` 在 `source_available=true` 时必须尽量填 `source_location`、`source_evidence`、`patch_proposal`、`regression_test`。
 - `insufficient_data` 必须在 `reason` 里写明缺什么。
 - `correct_deny` 和 `customer_constraint` 不需要 `patch_proposal`。
 
@@ -158,7 +185,8 @@
 - `correct_deny` 和 `customer_constraint` 抽样说明；
 - `operational_failure` 清单与原因；
 - `insufficient_data` 缺口统计；
-- 版本匹配情况：manifest 版本 vs wheel/source 版本；
+- `policy_ambiguous=true` 的清单与原因，单列“需客户确认”；
+- 版本匹配情况：manifest 版本 vs wheel/source 版本；如果未提供源码，写明 `source_available=false`；
 - Top 5 修复建议，按收益/风险排序。
 
 3. `fix_plan.md`
@@ -202,8 +230,9 @@
 - `fp_findings.jsonl` 行数等于已分析 Deny 数；
 - `tool_call_id` 无重复、无缺失、与 `denials.jsonl` 对应；
 - 五类计数；
-- 每条 `engine_fp` 都有 `suggested_fix`；能定位源码的必须有 `source_location` 和 `patch_proposal`；
+- 每条 `engine_fp` 都有 `suggested_fix`；`source_available=true` 时能定位源码的必须有 `source_location` 和 `patch_proposal`；
 - 每条 `insufficient_data` 都写明缺什么；
+- `policy_ambiguous=true` 的数量与清单已写入报告；
 - `FP_REPORT.md` 统计与 `fp_findings.jsonl` 完全一致；
 - 如果 `denials_capped=true`，必须明确写“本包不完整，不能用于全量误报率结论”；
 - 如果 `version_match=false`，必须明确写“修复方案基于不匹配版本，需在目标版本复核”。
