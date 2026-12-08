@@ -630,6 +630,59 @@ def build_conclusions(db: dict, health: list[dict], log: dict, config: dict) -> 
     return c
 
 
+def overall_conclusion(db: dict, health: list[dict], log: dict, config: dict) -> str:
+    """把多行分析压成一句可执行的总结论。"""
+    total = int(db.get("total") or 0)
+    if total <= 0:
+        return "时间范围内没有记录，先用 --since all/7d 或指定正确的 --db 再判断。"
+    dur = db.get("duration") or {}
+    avg = dur.get("avg_ms")
+    p95 = dur.get("p95_ms")
+    p99 = dur.get("p99_ms")
+    max_ms = dur.get("max_ms")
+    l3 = db.get("l3_summary") or {}
+    called = int(l3.get("called") or 0)
+    not_called = int(l3.get("not_called") or 0)
+    queues = [
+        float(s["executor_queue"]) for s in health
+        if s.get("executor_queue") is not None
+    ]
+    qmax = max(queues) if queues else None
+    formal = db.get("formal_comparison") or {}
+    f_p95 = formal.get("formal_p95_ms")
+    n_p95 = formal.get("non_formal_p95_ms")
+    formal_ratio = (f_p95 / n_p95) if f_p95 and n_p95 else None
+    slow = db.get("slow_action_types") or []
+    top_slow = "、".join(
+        str(row.get("action_type") or "未知") for row in slow[:3]
+    ) or "未知"
+    if qmax is not None and qmax > 0:
+        return (
+            f"本次 health 采样看到线程池排队（最大 {qmax:.0f}），主要瓶颈更像并发排队，"
+            "优先增加 AGENT_MOSS_EXECUTOR_WORKERS 或降低单请求耗时。"
+        )
+    if called and called / total >= 0.5:
+        return (
+            f"本次 L3 实际调用占 {pct(called,total)}，平均 {fmt_ms(avg)}、P95 {fmt_ms(p95)}，"
+            "主要耗时更像来自 L3，先检查模型延迟/并发与超时重试。"
+        )
+    if formal_ratio is not None and formal_ratio >= 1.5:
+        return (
+            f"本次形式化命中请求 P95 是非形式化请求的 {formal_ratio:.1f} 倍，"
+            "形式化是主要可疑项，建议对比关闭 L2.2-stateful 前后的耗时。"
+        )
+    if p95 and avg and p95 >= avg * 2:
+        return (
+            f"本次 L3 未占主导、未观察到排队、形式化也不明显更高；"
+            f"耗时主要是少数慢请求拖尾（平均 {fmt_ms(avg)}、P95 {fmt_ms(p95)}、"
+            f"P99 {fmt_ms(p99)}、最大 {fmt_ms(max_ms)}），先查最慢的 {top_slow}。"
+        )
+    return (
+        f"本次没有发现 L3、排队或形式化是主要瓶颈，耗时集中在 {top_slow} 等动作；"
+        f"平均 {fmt_ms(avg)}、P95 {fmt_ms(p95)}、最大 {fmt_ms(max_ms)}。"
+    )
+
+
 def render_markdown(report: dict) -> str:
     db = report.get("db_stats") or {}
     dur = db.get("duration") or {}
@@ -715,6 +768,8 @@ def render_markdown(report: dict) -> str:
     lines += ["", "> 完整误报逐条分类请使用 collect_fp_evidence.py 生成证据包。", "", "## 6. 结论", ""]
     for item in report.get("conclusions") or []:
         lines.append(f"- {item}")
+    if report.get("overall_conclusion"):
+        lines += ["", "## 7. 一句话结论", "", f"**{report['overall_conclusion']}**"]
     return "\n".join(lines) + "\n"
 
 
@@ -738,6 +793,7 @@ def main() -> int:
     db_stats = query_db(db, parse_since(args.since)) if db else {}
     log_stats = analyze_log(log_path)
     conclusions = build_conclusions(db_stats, health_samples, log_stats, config)
+    overall = overall_conclusion(db_stats, health_samples, log_stats, config)
     report = {
         "generated_at": now_iso(),
         "script_version": SCRIPT_VERSION,
@@ -751,6 +807,7 @@ def main() -> int:
         "health_samples": health_samples,
         "log": log_stats,
         "conclusions": conclusions,
+        "overall_conclusion": overall,
     }
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out = Path(args.out).expanduser() if args.out else Path.cwd() / f"perf-report-{stamp}.md"
@@ -767,6 +824,7 @@ def main() -> int:
         print("\n=== 性能/误报健康摘要 ===")
         for item in conclusions:
             print(f"- {item}")
+        print(f"\n一句话结论：{overall}")
     return 0
 
 

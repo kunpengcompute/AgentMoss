@@ -77,6 +77,16 @@ def test_query_db_counts_l3_and_formal(tmp_path: Path):
     assert result["deny_risk_types"] == [{"risk_type": "test", "count": 2}]
 
 
+def test_overall_conclusion_prefers_l3_when_mostly_called(tmp_path: Path):
+    doctor = _load_doctor()
+    db = doctor.query_db(_make_db(tmp_path), "")
+    text = doctor.overall_conclusion(
+        db, [], {"slow_lines": 0, "path": ""},
+        {"findings": []},
+    )
+    assert "L3 实际调用占 60.00%" in text
+
+
 def test_render_markdown_contains_conclusions(tmp_path: Path):
     doctor = _load_doctor()
     db = doctor.query_db(_make_db(tmp_path), "")
