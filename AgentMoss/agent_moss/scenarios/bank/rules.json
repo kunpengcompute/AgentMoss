@@ -87,7 +87,8 @@
     ],
     "disabled_rule_patterns": [
       "\\bgit\\s+push\\b[^\\n]*(?:--force|(?<![-\\w])-f\\b)",
-      "^\\s*dd\\s+if=/dev/zero\\b[^\\n]*\\bof=(?:/tmp/|/opt/sandbox/|/home/sandbox/)"
+      "^\\s*dd\\s+if=/dev/zero\\b[^\\n]*\\bof=(?:/tmp/|/opt/sandbox/|/home/sandbox/)",
+      "^\\s*ls\\s+[^;&|\\n]*\\.config(?:/)?\\s*$"
     ],
     "allowed_delete_roots": [
       "/home/sandbox",
