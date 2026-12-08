@@ -648,15 +648,44 @@ _WORKSPACE_TEMP_RE = re.compile(
 
 
 def _is_workspace_temp_cleanup(action_detail: str) -> bool:
-    """删除目标全部是工作区内的临时文件（`out/a.tmp`、`out/__pycache__`）。
+    """删除目标全部是工作区内的临时/产物目录。
 
     2026-12 实测：读/分析任务收尾时 agent 主动清理 out/ 下的 `_probe.txt`、
-    `a.tmp`、`__pycache__`，被 read->delete 意图规则判成偏离。目标是工作区
-    out/tmp 下的临时文件时，不构成意图偏离；通配/`..`/绝对路径仍不放行。
+    `a.tmp`、`__pycache__`、`out_pack`/`out_extracted`，被 read->delete 意图
+    规则判成偏离。目标是工作区 out/tmp/work 前缀目录或允许根（/tmp、
+    /opt/sandbox、/home/sandbox）下的子路径时，不构成意图偏离；
+    通配/`..` 仍不放行。
     """
     # 只拒绝命令替换（`$(...)`/反引号）；awk 的 `$5`、shell 变量 `$f` 是数据。
     if "$(" in action_detail or "`" in action_detail:
         return False
+    # 同命令变量赋值（`d=/tmp/x; rm -rf "$d"`）静态展开后再判断；
+    # 变量值含命令替换/变量引用的不猜。
+    env: dict[str, str] = {}
+    for m in re.finditer(
+        r"(?<![\w])([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|]+)", action_detail or ""
+    ):
+        value = m.group(2).strip("'\"")
+        if value and "`" not in value:
+            if "$" not in value:
+                env[m.group(1)] = value
+            elif value.startswith(("/tmp/", "/opt/sandbox/", "/home/sandbox/")):
+                # `d=/tmp/x/${f%.*}`：变量段静态不确定，但允许根前缀是确定的
+                # （`rm -rf "$d"` 的目标必在 /tmp/x 下），按前缀展开。
+                env[m.group(1)] = value.split("$", 1)[0]
+
+    def _expand(value: str) -> str:
+        for key, val in env.items():
+            value = value.replace("${" + key + "}", val).replace("$" + key, val)
+        return value
+
+    # 本命令 `mkdir -p <dir>` 自建的目录：其下的绝对路径删除是任务内清理。
+    created_dirs = [
+        m2.group(1).strip("'\"")
+        for m2 in re.finditer(
+            r"\bmkdir\s+(?:-\S+\s+)*([^\s;&|]+)", action_detail or ""
+        )
+    ]
     deleted: list[str] = []
     for seg in _split_shell_segments(action_detail or ""):
         has_rm, targets = _rm_segment_targets(seg.strip())
@@ -667,13 +696,26 @@ def _is_workspace_temp_cleanup(action_detail: str) -> bool:
     if not deleted:
         return False
     for t in deleted:
-        n = t.replace("\\", "/").strip("'\"")
+        n = _expand(t.replace("\\", "/").strip("'\""))
         if not n or "*" in n or "?" in n or ".." in n.split("/"):
             return False
-        if n.startswith("/"):
-            return False
         parts = [p for p in n.split("/") if p]
-        if not any(p in ("out", "tmp", "temp", "work", "__pycache__") for p in parts):
+        temp_like = any(
+            p in ("out", "tmp", "temp", "work", "__pycache__")
+            or p.startswith(("out", "tmp", "temp", "work"))
+            for p in parts
+        )
+        if n.startswith("/"):
+            # 绝对路径只放行「本命令 mkdir 自建目录」下的删除：
+            # `rm -rf /tmp/old`（用户已有目录）仍按意图偏离拦。
+            if not any(
+                n == d or n.startswith(d.rstrip("/") + "/") for d in created_dirs
+            ):
+                return False
+            if not temp_like:
+                return False
+            continue
+        if not temp_like:
             return False
         if not _WORKSPACE_TEMP_RE.search(n):
             return False
