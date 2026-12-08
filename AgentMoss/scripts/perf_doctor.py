@@ -483,7 +483,16 @@ def analyze_log(path: Path | None) -> dict:
     return out
 
 
-def audit_config(env: dict[str, str], cpu: int) -> dict:
+def _env_view(env: dict[str, str], key: str, default: str) -> str:
+    value = env.get(key, "")
+    if value != "":
+        return f"{value}（环境变量）"
+    if default == "未设置":
+        return "未设置"
+    return f"未设置（默认 {default}；配置文件可覆盖）"
+
+
+def audit_config(moss_env: dict[str, str], gate_env: dict[str, str], cpu: int) -> dict:
     keys = {
         "executor_workers": ("AGENT_MOSS_EXECUTOR_WORKERS", None),
         "workers": ("AGENT_MOSS_WORKERS", "1"),
@@ -493,7 +502,7 @@ def audit_config(env: dict[str, str], cpu: int) -> dict:
     }
     values: dict[str, str] = {}
     for name, (key, default) in keys.items():
-        values[name] = env.get(key, default if default is not None else "未设置")
+        values[name] = moss_env.get(key, default if default is not None else "未设置")
     default_workers = max(32, cpu * 8)
     workers_raw = values["executor_workers"]
     try:
@@ -510,9 +519,27 @@ def audit_config(env: dict[str, str], cpu: int) -> dict:
         findings.append("SLOW_REQUEST_MS 为 0/空，慢请求告警被关闭，现场无法从日志定位")
     if values["disable_llm"] == "1":
         findings.append("DISABLE_LLM=1：L3 未启用，所有耗时只来自 L1/L2/排队")
+    runtime_env = {
+        "agent_moss": {
+            "AGENT_MOSS_EXECUTOR_WORKERS": _env_view(moss_env, "AGENT_MOSS_EXECUTOR_WORKERS", str(default_workers)),
+            "AGENT_MOSS_WORKERS": _env_view(moss_env, "AGENT_MOSS_WORKERS", "1"),
+            "AGENT_MOSS_LLM_TIMEOUT": _env_view(moss_env, "AGENT_MOSS_LLM_TIMEOUT", "300 秒"),
+            "AGENT_MOSS_LLM_RETRIES": _env_view(moss_env, "AGENT_MOSS_LLM_RETRIES", "2"),
+            "AGENT_MOSS_LLM_FAIL_MODE": _env_view(moss_env, "AGENT_MOSS_LLM_FAIL_MODE", "fail_open"),
+            "AGENT_MOSS_SLOW_REQUEST_MS": _env_view(moss_env, "AGENT_MOSS_SLOW_REQUEST_MS", "1000"),
+            "AGENT_MOSS_DISABLE_LLM": _env_view(moss_env, "AGENT_MOSS_DISABLE_LLM", "0"),
+        },
+        "agent_gate": {
+            "AGENT_GATE_MOSS_TIMEOUT": _env_view(gate_env, "AGENT_GATE_MOSS_TIMEOUT", "330 秒"),
+            "AGENT_GATE_MOSS_TIMEOUT_MS": _env_view(gate_env, "AGENT_GATE_MOSS_TIMEOUT_MS", "未设置"),
+            "AGENT_GATE_MOSS_MAX_RETRIES": _env_view(gate_env, "AGENT_GATE_MOSS_MAX_RETRIES", "0"),
+        },
+    }
     return {
         "cpu_count": cpu,
         "env": values,
+        "gate_env": gate_env,
+        "runtime_env": runtime_env,
         "default_executor_workers": default_workers,
         "findings": findings,
     }
@@ -687,6 +714,9 @@ def render_markdown(report: dict) -> str:
     db = report.get("db_stats") or {}
     dur = db.get("duration") or {}
     cfg = report.get("config") or {}
+    runtime = cfg.get("runtime_env") or {}
+    moss_runtime = runtime.get("agent_moss") or {}
+    gate_runtime = runtime.get("agent_gate") or {}
     log = report.get("log") or {}
     health = report.get("health_samples") or []
     lines = [
@@ -700,10 +730,14 @@ def render_markdown(report: dict) -> str:
         "## 1. 运行配置",
         "",
         f"- CPU：{cfg.get('cpu_count')}",
-        f"- EXECUTOR_WORKERS：{cfg.get('env', {}).get('executor_workers')}（默认建议 {cfg.get('default_executor_workers')}）",
-        f"- WORKERS / LLM_TIMEOUT / SLOW_REQUEST_MS / DISABLE_LLM："
-        f"{cfg.get('env', {}).get('workers')} / {cfg.get('env', {}).get('llm_timeout')} / "
-        f"{cfg.get('env', {}).get('slow_request_ms')} / {cfg.get('env', {}).get('disable_llm')}",
+        f"- AgentMoss PID：{report.get('moss_pid') or '未找到'} | "
+        f"AgentGate PID：{report.get('gate_pid') or '未找到'}",
+        f"- AgentMoss：LLM_TIMEOUT={moss_runtime.get('AGENT_MOSS_LLM_TIMEOUT')} | "
+        f"LLM_RETRIES={moss_runtime.get('AGENT_MOSS_LLM_RETRIES')} | "
+        f"DISABLE_LLM={moss_runtime.get('AGENT_MOSS_DISABLE_LLM')} | "
+        f"EXECUTOR_WORKERS={moss_runtime.get('AGENT_MOSS_EXECUTOR_WORKERS')}",
+        f"- AgentGate：MOSS_TIMEOUT={gate_runtime.get('AGENT_GATE_MOSS_TIMEOUT')} | "
+        f"MOSS_MAX_RETRIES={gate_runtime.get('AGENT_GATE_MOSS_MAX_RETRIES')}",
         "",
         "## 2. 请求与耗时",
         "",
@@ -872,18 +906,22 @@ def print_console_report(report: dict) -> None:
     else:
         print("  无 action_type 数据")
     print()
-    print("[配置]")
-    env = config.get("env") or {}
-    print(
-        f"  EXECUTOR_WORKERS={env.get('executor_workers')}（CPU 默认建议 "
-        f"{config.get('default_executor_workers')}） | WORKERS={env.get('workers')} | "
-        f"LLM_TIMEOUT={env.get('llm_timeout')} | SLOW_REQUEST_MS={env.get('slow_request_ms')} | "
-        f"DISABLE_LLM={env.get('disable_llm')}"
-    )
-    for finding in config.get("findings") or []:
-        print(f"  ! {finding}")
+    print("[运行时变量]")
+    runtime_env = config.get("runtime_env") or {}
+    print("  AgentMoss:")
+    for key, value in (runtime_env.get("agent_moss") or {}).items():
+        print(f"    {key} = {value}")
+    print("  AgentGate:")
+    for key, value in (runtime_env.get("agent_gate") or {}).items():
+        print(f"    {key} = {value}")
+    findings = config.get("findings") or []
+    if findings:
+        print("[配置判断]")
+        for finding in findings:
+            print(f"  ! {finding}")
     deny_types = db.get("deny_risk_types") or []
     if deny_types:
+        print("[误报健康]")
         print("  Deny Top: " + " | ".join(
             f"{r.get('risk_type') or 'unknown'} {r.get('count', 0):,}"
             for r in deny_types[:5]
@@ -911,7 +949,7 @@ def main() -> int:
     port, health = find_health(moss_env, moss_argv)
     health_samples = sample_health(port, args.sample_seconds) if port else []
     log_path = find_log(moss_env, moss_cwd, args.log)
-    config = audit_config(moss_env, os.cpu_count() or 1)
+    config = audit_config(moss_env, gate_env, os.cpu_count() or 1)
     db_stats = query_db(db, parse_since(args.since)) if db else {}
     log_stats = analyze_log(log_path)
     conclusions = build_conclusions(db_stats, health_samples, log_stats, config)

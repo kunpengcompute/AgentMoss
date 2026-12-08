@@ -87,6 +87,17 @@ def test_overall_conclusion_prefers_l3_when_mostly_called(tmp_path: Path):
     assert "L3 实际调用占 60.00%" in text
 
 
+def test_audit_config_shows_runtime_timeouts():
+    doctor = _load_doctor()
+    cfg = doctor.audit_config(
+        {"AGENT_MOSS_LLM_TIMEOUT": "90", "AGENT_MOSS_DISABLE_LLM": "0"},
+        {"AGENT_GATE_MOSS_TIMEOUT": "330"},
+        8,
+    )
+    assert "90（环境变量）" in cfg["runtime_env"]["agent_moss"]["AGENT_MOSS_LLM_TIMEOUT"]
+    assert "330（环境变量）" in cfg["runtime_env"]["agent_gate"]["AGENT_GATE_MOSS_TIMEOUT"]
+
+
 def test_console_report_is_sectioned(tmp_path: Path, capsys):
     doctor = _load_doctor()
     db = doctor.query_db(_make_db(tmp_path), "")
