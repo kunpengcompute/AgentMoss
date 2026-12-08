@@ -132,11 +132,15 @@ def test_print_summary_mentions_scope_and_l3(tmp_path: Path, capsys):
 
     collector.print_summary(summary)
     out = capsys.readouterr().out
-    assert "记录总数: 10 条（Allow 5（50.0%）/ Deny 5（50.0%））" in out
-    assert "Deny 分层: L1 1 条（20.0%）/ L2 2 条（40.0%）/ L3 2 条（40.0%）" in out
-    assert "多层级 1 条（20.0%）" in out
-    assert "无层信息 1 条（20.0%）" in out
-    assert "L3 实际调用: 5 条" in out
+    assert "记录总数 : 10 条" in out
+    assert "Allow    : 5 条（50.00%）" in out
+    assert "Deny     : 5 条（50.00%）" in out
+    assert "L1       : 1 条（20.00%）" in out
+    assert "L2       : 2 条（40.00%）" in out
+    assert "L3       : 2 条（40.00%）" in out
+    assert "多层级   : 1 条（20.00%）" in out
+    assert "无层信息 : 1 条（20.00%）" in out
+    assert "实际调用   : 5 条（50.00%）" in out
     assert "不受 --max-denials 导出上限影响" in out
 
     summary["export"] = {
@@ -149,5 +153,5 @@ def test_print_summary_mentions_scope_and_l3(tmp_path: Path, capsys):
     collector.print_summary(summary)
     capped_out = capsys.readouterr().out
     assert "导出不完整" in capped_out
-    assert "10 / 1338 条" in capped_out
+    assert "10 / 1,338 条" in capped_out
     assert "--max-denials 0" in capped_out

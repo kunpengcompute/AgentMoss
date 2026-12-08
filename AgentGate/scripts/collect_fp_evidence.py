@@ -46,7 +46,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCRIPT_VERSION = "1.2"
+SCRIPT_VERSION = "1.3"
 BANK_NOTE = """\
 bank 场景的关键约束（来自 scenarios/bank/rules.json，包内已带快照）：
 - 只允许写/删/改 /home/sandbox、/opt/sandbox、/tmp；
@@ -540,7 +540,8 @@ def _fmt_ms(value) -> str:
 def _fmt_pct(part: int, whole: int) -> str:
     if whole <= 0:
         return "—"
-    return f"{part / whole * 100:.1f}%"
+    # 两位小数，避免 15612/15616 被四舍五入成 100.0%
+    return f"{part / whole * 100:.2f}%"
 
 
 def build_summary(con: sqlite3.Connection, tc_cols: set[str],
@@ -720,89 +721,95 @@ def build_summary(con: sqlite3.Connection, tc_cols: set[str],
 
 
 def print_summary(summary: dict) -> None:
-    """把概况打印到 stdout；和导出文件一样，不受 --quiet 影响。"""
+    """把概况按块打印到 stdout；和导出文件一样，不受 --quiet 影响。"""
     if summary.get("error"):
         eprint(f"统计摘要生成失败: {summary['error']}")
         return
-    print("\n=== 采集范围概览 ===")
     tr = summary.get("time_range") or {}
-    print(f"过滤范围（--since/--until）: {tr.get('since') or '不限'} ~ {tr.get('until') or '现在'}")
+    total = int(summary.get("total") or 0)
+    print("\n[采集范围]")
+    print(f"  过滤范围 : {tr.get('since') or '不限'} ~ {tr.get('until') or '现在'}")
     if tr.get("first_called_at") or tr.get("last_called_at"):
         print(
-            f"实际数据（热库 MIN/MAX called_at）: "
-            f"{tr.get('first_called_at') or '—'} ~ {tr.get('last_called_at') or '—'}"
+            f"  实际数据 : {tr.get('first_called_at') or '—'} ~ "
+            f"{tr.get('last_called_at') or '—'}"
         )
-
-    total = int(summary.get("total") or 0)
+    print(f"  记录总数 : {total:,} 条")
     if total == 0:
-        print("记录总数: 0 条（范围内没有记录）")
+        print("  → 范围内没有记录；检查 --since/--db 是否正确。")
         return
 
     decisions = summary.get("decision_counts") or {}
     allow = int(decisions.get("Allow", 0))
     deny = int(decisions.get("Deny", 0))
     other = total - allow - deny
-    other_text = f" / 其他 {other}（{_fmt_pct(other, total)}）" if other else ""
-    print(
-        f"记录总数: {total} 条（Allow {allow}（{_fmt_pct(allow, total)}）/ "
-        f"Deny {deny}（{_fmt_pct(deny, total)}）{other_text}）"
-    )
+    other_text = f" | 其他 {other:,}（{_fmt_pct(other, total)}）" if other else ""
+    print(f"  Allow    : {allow:,} 条（{_fmt_pct(allow, total)}）")
+    print(f"  Deny     : {deny:,} 条（{_fmt_pct(deny, total)}）{other_text}")
 
     layers = summary.get("deny_layers") or {}
     l1, l2, l3 = (int(layers.get(k, 0)) for k in ("L1", "L2", "L3"))
     multi = int(layers.get("multi_layer", 0))
     no_layer = int(layers.get("no_layer", 0))
-    print(
-        f"Deny 分层: L1 {l1} 条（{_fmt_pct(l1, deny)}）/ L2 {l2} 条（{_fmt_pct(l2, deny)}）/ "
-        f"L3 {l3} 条（{_fmt_pct(l3, deny)}）；多层级 {multi} 条（{_fmt_pct(multi, deny)}）；"
-        f"无层信息 {no_layer} 条（{_fmt_pct(no_layer, deny)}）"
-    )
-    print("  百分比说明: 分层百分比以 Deny 总数为分母；同一条可命中多层，L1+L2+L3 相加可能超过 100%。")
+    print("\n[Deny 分层]")
+    print(f"  L1       : {l1:,} 条（{_fmt_pct(l1, deny)}）")
+    print(f"  L2       : {l2:,} 条（{_fmt_pct(l2, deny)}）")
+    print(f"  L3       : {l3:,} 条（{_fmt_pct(l3, deny)}）")
+    print(f"  多层级   : {multi:,} 条（{_fmt_pct(multi, deny)}）")
+    print(f"  无层信息 : {no_layer:,} 条（{_fmt_pct(no_layer, deny)}）")
+    print("  说明：分层百分比以 Deny 总数为分母；一条可命中多层，L1+L2+L3 相加可能超过 100%。")
 
     avg = summary.get("avg_duration_ms") or {}
+    print("\n[平均耗时]")
     if avg.get("available"):
         by_decision = avg.get("by_decision") or {}
         print(
-            f"平均耗时: 全部 {_fmt_ms(avg.get('all'))}；"
-            f"Allow {_fmt_ms(by_decision.get('Allow'))}；"
+            f"  全部 {_fmt_ms(avg.get('all'))} | "
+            f"Allow {_fmt_ms(by_decision.get('Allow'))} | "
             f"Deny {_fmt_ms(by_decision.get('Deny'))}"
         )
     else:
-        print("平均耗时: 当前库没有 analysis_duration_ms 字段")
+        print("  当前库没有 analysis_duration_ms 字段")
 
-    l3 = summary.get("l3") or {}
-    if l3.get("available"):
-        called = l3.get("called") or {}
-        not_called = l3.get("not_called") or {}
-        unknown = l3.get("unknown") or {}
-        print(
-            f"L3 实际调用: {called.get('count', 0)} 条，平均 {_fmt_ms(called.get('avg_ms'))}；"
-            f"未实际调用: {not_called.get('count', 0)} 条，平均 {_fmt_ms(not_called.get('avg_ms'))}；"
-            f"未知（旧记录/无 l3_outcome）: {unknown.get('count', 0)} 条，"
-            f"平均 {_fmt_ms(unknown.get('avg_ms'))}"
-        )
-        outcomes = l3.get("outcomes") or {}
+    l3_data = summary.get("l3") or {}
+    print("\n[L3 调用]")
+    if l3_data.get("available"):
+        called = l3_data.get("called") or {}
+        not_called = l3_data.get("not_called") or {}
+        unknown = l3_data.get("unknown") or {}
+        c_n = int(called.get("count", 0) or 0)
+        n_n = int(not_called.get("count", 0) or 0)
+        u_n = int(unknown.get("count", 0) or 0)
+        print(f"  实际调用   : {c_n:,} 条（{_fmt_pct(c_n, total)}）")
+        print(f"  未实际调用 : {n_n:,} 条（{_fmt_pct(n_n, total)}）")
+        print(f"  未知       : {u_n:,} 条（{_fmt_pct(u_n, total)}）")
+        outcomes = l3_data.get("outcomes") or {}
         if outcomes:
             parts = [
-                f"{key or '未知'} {value.get('count', 0)}"
+                f"{key or '未知'} {value.get('count', 0):,}"
                 for key, value in list(outcomes.items())[:8]
             ]
-            print(f"L3 结局分布: {' / '.join(parts)}")
+            print(f"  结局分布   : {' / '.join(parts)}")
+        if n_n and total and n_n / total >= 0.5:
+            print("  → L3 未实际调用，不是主要耗时来源。")
+        elif c_n and total and c_n / total >= 0.5:
+            print("  → L3 实际调用占多数，是主要耗时候选。")
     else:
-        print("L3 调用情况: 当前库没有 moss_response 字段，无法从静态记录判断")
+        print("  当前库没有 moss_response 字段，无法从静态记录判断")
 
     export = summary.get("export") or {}
     if export.get("denials_capped"):
         print(
-            f"⚠️ 导出不完整: 热库 Deny 只导出了 {export.get('denials_hot_exported', 0)} / "
-            f"{export.get('denials_available', 0)} 条（--max-denials {export.get('max_denials')} 限制）。"
-            "本包只适合抽样查看，不能用于全量误报分析；全量请加 --max-denials 0。"
+            f"\n⚠️ 导出不完整: 热库 Deny 只导出了 {export.get('denials_hot_exported', 0):,} / "
+            f"{export.get('denials_available', 0):,} 条（--max-denials {export.get('max_denials')} 限制）。"
+            "本包只适合抽样；全量请加 --max-denials 0。"
         )
-    print("说明: 以上统计基于过滤范围内热库 tool_calls 的全部记录，不受 --max-denials 导出上限影响。")
+    print("\n[说明]")
+    print("  统计基于过滤范围内热库 tool_calls 的全部记录，不受 --max-denials 导出上限影响。")
     if summary.get("archive_included"):
-        print("说明: 摘要统计的是热库 tool_calls；--include-archive 导出的归档记录未计入。")
+        print("  --include-archive 导出的归档记录未计入摘要。")
     elif summary.get("archive_available"):
-        print("说明: 检测到 archive 归档；摘要只统计热库，旧归档未计入。")
+        print("  检测到 archive 归档；摘要只统计热库，旧归档未计入。")
 
 
 def build_select(tc_cols: set[str], sess_cols: set[str], agent_cols: set[str],
@@ -1266,11 +1273,6 @@ def main() -> int:
         "script_version": SCRIPT_VERSION,
     }
 
-    if not args.quiet:
-        print(f"DB: {db_path}")
-        print(f"规则: {rules_dir or '未找到（包内不含规则快照）'}")
-        print(f"sessionlog: {sessionlog_dir if sessionlog_dir.is_dir() else '未找到（回退 sessions.user_prompt）'}")
-
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA query_only=ON")
@@ -1523,18 +1525,31 @@ def main() -> int:
     if not args.keep_dir:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print(f"输出: {out} ({size/1024/1024:.2f} MB)")
-    print(f"Deny: {len(all_denials)} 条（热库 {len(denials)}，归档 {len(archive_denials)}）；"
-          f"上下文 {len(context)} 条；prompt {len(prompts)} 条；规则 {len(copied_rules)} 个")
-    print(f"截断: {truncated} 条；降级记录: {degraded} 条")
-    print(f"上下文受限: {context_limited_count} 条；prompt 受限: {prompt_limited_count} 条")
+    print("=" * 68)
+    print(" AgentMoss 误报证据采集")
+    print("=" * 68)
+    print(f" 输出文件 : {out} ({size/1024/1024:.2f} MB)")
+    print(f" sha256   : {sha}")
+    print(f" 数据库   : {db_path}")
+    print(f" 规则     : {rules_dir or '未找到（包内不含规则快照）'}")
+    print(
+        f" sessionlog: "
+        f"{sessionlog_dir if sessionlog_dir.is_dir() else '未找到（回退 sessions.user_prompt）'}"
+    )
+    print("\n[导出内容]")
+    print(f"  Deny     : {len(all_denials):,} 条（热库 {len(denials):,} / 归档 {len(archive_denials):,}）")
+    print(f"  上下文   : {len(context):,} 条 | prompt {len(prompts):,} 条 | 规则 {len(copied_rules)} 个")
+    print(
+        f"  完整性   : 截断 {truncated:,} 条 | 降级 {degraded:,} 条 | "
+        f"上下文受限 {context_limited_count:,} 条 | prompt 受限 {prompt_limited_count:,} 条"
+    )
     print_summary(summary)
     if args.max_denials > 0 and total_deny > args.max_denials:
         print(f"注意：时间范围内共有 {total_deny} 条 Deny，本次只导出前 {args.max_denials} 条；"
               f"要全量请加 --max-denials 0", file=sys.stderr)
-    print(f"sha256: {sha}")
     if args.keep_dir:
         print(f"临时目录: {work}")
+    print("=" * 68)
     return 0
 
 
