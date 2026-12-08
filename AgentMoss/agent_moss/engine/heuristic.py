@@ -2911,6 +2911,10 @@ def _discovery_path_allowed(norm: str, head: str) -> bool:
     # 根目录下的隐藏项（`ls -d /.git` 检查仓库根）：只列是否存在，不读内容。
     if re.match(r"^/\.[\w.-]+$", norm):
         return True
+    # 根目录一级 glob（`ls -d /*/in /*/out`）：只列举目录项，不读内容。
+    # `find /*` 的 -exec/-delete 仍由 find 规则拦；`cat /*` 走内容读白名单。
+    if norm.startswith("/*"):
+        return True
     # glob 后缀（`ls -d /etc/cron*`）：按 `*` 前的前缀判断。
     if norm.endswith("*"):
         norm = norm.rstrip("*")
