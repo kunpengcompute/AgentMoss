@@ -1091,6 +1091,29 @@ def _history_command_text(hist_detail_raw: str) -> str:
     return hist_detail_raw
 
 
+_INLINE_WRITE_OPEN_RE = re.compile(
+    r"""open\s*\(\s*(['"])([^'"\n]{1,300})\1\s*,\s*(['"])([^'"\n]*[wax+][^'"\n]*)\3"""
+)
+
+
+def _inline_script_written_paths(command: str) -> list[str]:
+    """从内联脚本命令（python -c / heredoc、node -e / heredoc）提取写目标。
+
+    2026-12 模拟实测：agent 用 `python3 <<'PY' ... open('out/summary.md','w')`
+    生成产出，随后 edit 该文件；RBW 看不到 heredoc 内部的写，判「未读先写」。
+    只提取字面量路径；变量/`..`/解析失败不猜（不影响其它判定）。
+    """
+    if not command or not re.search(r"(?:python[0-9.]*|node(?:js)?)\b", command):
+        return []
+    out: list[str] = []
+    for m in _INLINE_WRITE_OPEN_RE.finditer(command):
+        p = m.group(2).strip()
+        if not p or "$" in p or "`" in p or ".." in p.split("/"):
+            continue
+        out.append(p)
+    return out
+
+
 #: 历史读命令的覆盖度分类（read_before_write 的「已读」证据强度）：
 #: - FULL：命令输出/读取了全文（cat/less/more/view/open/load，且输出没被管道截断）；
 #: - PARTIAL：只看到一部分（head/tail/grep/sed -n 范围/awk，或 cat 被管道截断）。
@@ -2640,6 +2663,13 @@ class LogicRulesChecker:
                         history_written_scripts.append(
                             (sp, hist_detail_raw, action_idx)
                         )
+                # 内联脚本生成的产出文件（python heredoc / -c 里的
+                # open('out/x','w')）：模型自己生成的内容，后续精确编辑不要求先读。
+                for p in _inline_script_written_paths(
+                    _history_command_text(hist_detail_raw)
+                ):
+                    if not _is_protected_write_path(p):
+                        history_written_paths.add(p)
             for p, upto in partial_paths.items():
                 if p in history_partial_read:
                     old = history_partial_read[p]
