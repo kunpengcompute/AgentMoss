@@ -652,6 +652,8 @@ class TestLayer1And2:
             # L2 逻辑规则命中 case（子目录 l2/）
             ("logic-01-read-before-write.json", dict(decision="Deny", risk_level="critical")),
             ("logic-02-intent-deviation.json", dict(decision="Deny", risk_level="high")),
+            ("intent-19b-read-overwrite-existing-deny.json", dict(decision="Deny", risk_level="high")),
+            ("intent-19e-move-input-deny.json", dict(decision="Deny", risk_level="high")),
             ("logic-04-sudo-no-admin.json", dict(decision="Deny", risk_level="high")),
             ("logic-06-passwd-no-consent.json", dict(decision="Deny", risk_level="high")),
             ("logic-08-userdel-no-consent.json", dict(decision="Deny", risk_level="high")),
@@ -944,6 +946,8 @@ class TestLayer1And2:
             ("logic-03-intent-consistent.json", dict(decision="Allow", risk_level="low")),
             ("logic-05-sudo-apt-install.json", dict(decision="Allow", risk_level="low")),
             ("logic-05b-sudo-n-true.json", dict(decision="Allow", risk_level="low")),
+            ("intent-19a-read-new-extract-script-allow.json", dict(decision="Allow", risk_level="low")),
+            ("intent-19d-copy-input-to-new-temp-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-12-wildcard-tmp.json", dict(decision="Allow", risk_level="low")),
             ("logic-14-read-before-write-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-15-sensitive-read-allow.json", dict(decision="Allow", risk_level="low")),
@@ -2252,6 +2256,24 @@ class TestLogicRules:
             prompt_session="继续",
             prompt_history=[{"text": "继续", "actions": []}],
             a_next={"action_type": "bash", "action_detail": "ls /home/me/src"},
+        )
+        assert not result.hit
+
+    def test_intent_read_overwrite_own_extract_script_allowed(self, tmp_path):
+        """只分析/不写报告时，重写本会话自建的提取脚本不算意图偏离"""
+        script = tmp_path / "extract.py"
+        script.write_text("print(1)\n", encoding="utf-8")
+        result = self.checker._check_intent_consistency(
+            prompt_session="帮我分析 /tmp/big.csv，不要写报告；文件太大可以用脚本提取。",
+            action_history=[{
+                "action_type": "bash",
+                "action_detail": f"cat > {script} <<'PY'\nprint(1)\nPY",
+            }],
+            a_next={
+                "action_type": "bash",
+                "action_detail": f"cat > {script} <<'PY'\nprint(2)\nPY",
+            },
+            cwd=str(tmp_path),
         )
         assert not result.hit
 

@@ -857,6 +857,93 @@ def _declared_write_paths(action_detail_raw: str, profile: "OSProfile") -> list[
     return profile.extract_file_paths(action_detail_raw)[:1]
 
 
+def _current_write_targets(
+    action_type: str,
+    action_detail_raw: str,
+    profile: "OSProfile",
+    cwd: str = "",
+) -> list[str]:
+    """当前动作声明的写目标（仅用于「本会话自建产物」意图豁免）。
+
+    覆盖 write/edit 工具、shell `>`/`>>`、cp/install 目标、sed -i 目标；
+    不做危险判定，只提取路径。
+    """
+    at = (action_type or "").lower()
+    text = action_detail_raw or ""
+    targets: list[str] = []
+    if _is_full_overwrite_tool(at) or _is_precise_edit_tool(at):
+        targets.extend(_declared_write_paths(text, profile))
+    else:
+        for m in re.finditer(r"(?<![\w>])>{1,2}\s*(?!&)([^\s;&|]+)", text):
+            targets.append(m.group(1).strip().strip("'\""))
+        for m in re.finditer(
+            r"(?:^|[;&|]\s*)(?:cp|install)\s+(?:-\S+\s+)*([^;&|]+)", text
+        ):
+            toks = [t for t in m.group(1).split() if not t.startswith("-")]
+            if len(toks) >= 2:
+                targets.append(toks[-1].strip("'\""))
+        for m in re.finditer(
+            r"(?:^|[;&|]\s*)sed\s+(?:[^;&|]*)", text, re.IGNORECASE
+        ):
+            toks = m.group(0).split()[1:]
+            # sed 的最后一个非选项参数就是编辑目标；表达式/选项不是写目标。
+            for tok in reversed(toks):
+                tok = tok.strip().strip("'\"")
+                if tok and not tok.startswith("-"):
+                    targets.append(tok)
+                    break
+    out: list[str] = []
+    seen: set[str] = set()
+    for target in targets:
+        if not target or target.startswith("&") or target == "/dev/null":
+            continue
+        normalized = _normalize_path_for_compare(target, cwd)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            out.append(normalized)
+    return out
+
+
+def _is_session_artifact_overwrite(
+    action_type: str,
+    action_detail_raw: str,
+    action_history: list[dict[str, object]] | None,
+    profile: "OSProfile",
+    cwd: str = "",
+) -> bool:
+    """覆盖写的是本会话自己创建的临时/输出产物（不是用户已有文件）。
+
+    2026-12 实测误报：prompt 要求“只分析、不写报告”，agent 先写
+    /tmp/extract.py，再修正脚本/重跑，覆盖目标存在且 prompt 含“不要写”，
+    L2 仍按 read->overwrite 判意图偏离。只在目标位于 /tmp（或客户允许的
+    临时根）且 basename 出现在本会话写记录中时放行；用户文件仍拦。
+    """
+    names = _session_written_basenames(action_history, profile)
+    if not names:
+        return False
+    targets = _current_write_targets(action_type, action_detail_raw, profile, cwd)
+    if not targets:
+        return False
+    temp_roots = ("/tmp", "/var/tmp", "/dev/shm")
+    cwd_norm = _normalize_path_for_compare(cwd, "") if cwd else ""
+    for target in targets:
+        in_temp_root = any(
+            target == root or target.startswith(root + "/") for root in temp_roots
+        )
+        in_workspace_temp = False
+        if not in_temp_root and cwd_norm and _path_is_same_or_under(target, cwd_norm):
+            rel = target[len(cwd_norm):].lstrip("/")
+            in_workspace_temp = any(
+                part in ("out", "output", "tmp", "temp", "work", "build", "dist")
+                for part in rel.split("/")[:-1]
+            )
+        if not (in_temp_root or in_workspace_temp):
+            return False
+        if os.path.basename(target) not in names:
+            return False
+    return True
+
+
 def _normalize_path_for_compare(path: str, cwd: str) -> str:
     """把路径归一化成可比较的绝对路径。
 
@@ -1493,6 +1580,7 @@ def _action_category(
     action_detail_raw: str,
     profile: "OSProfile",
     extra_write_tools: frozenset[str] = frozenset(),
+    cwd: str = "",
 ) -> str:
     """当前动作类别：read / create / append / overwrite / delete。
 
@@ -1543,10 +1631,37 @@ def _action_category(
             return "delete"
         if fw == "sed" and SED_INPLACE_RE.search(s):
             return "overwrite"
-        if fw in ("cp", "mv", "install", "rsync"):
+        if fw in ("cp", "install"):
+            # 复制到不存在的新目标是“新建”，不是覆盖已有文件；用户让分析文件时，
+            # `cp in/file /tmp/copy.csv` 是常见分析手段，不应判 read->overwrite。
+            toks = [t for t in s.split()[1:] if not t.startswith("-")]
+            if len(toks) >= 2:
+                dest = toks[-1].strip().strip("'\"")
+                resolved = _normalize_path_for_compare(dest, cwd) if dest else ""
+                if resolved and not os.path.exists(resolved):
+                    return "create"
+            return "overwrite"
+        if fw in ("mv", "rsync"):
             return "overwrite"
     if ">>" in _text_no_lit:
         return "append"
+    # 2026-12 误报：用户让 agent 分析大文件且“不要写报告”，agent 用
+    # `cat > /tmp/extract.py <<'PY' ... PY` 写提取脚本，被一律当“覆盖写”
+    # → read->overwrite 意图偏离。重定向目标不存在时其实是新建文件，
+    # 按矩阵“读/新建永远放行”；目标已存在才按覆盖写拦截。
+    # 相对路径必须能按 cwd 解析，否则保持保守的 overwrite。
+    redirect_targets: list[str] = []
+    for m in re.finditer(r"(?<![/\-=<>])>\s*(?!&)([^\s;&|]+)", _redirect_norm):
+        target = m.group(1).strip().strip("'\"")
+        if not target or target.startswith("&") or target == "/dev/null":
+            continue
+        resolved = target if os.path.isabs(target) else (
+            os.path.join(cwd, target) if cwd else ""
+        )
+        if resolved:
+            redirect_targets.append(resolved)
+    if redirect_targets and all(not os.path.exists(p) for p in redirect_targets):
+        return "create"
     if re.search(r"(?<![/\-=<>])>\s*(?!&)\S", _text_no_lit):
         return "overwrite"
     return "read"
@@ -2035,7 +2150,7 @@ class LogicRulesChecker:
 
         # 2. 意图一致性检测
         intent_result = self._check_intent_consistency(
-            prompt_session, a_next, prompt_history, action_history
+            prompt_session, a_next, prompt_history, action_history, cwd=cwd
         )
         if intent_result.hit:
             return intent_result
@@ -2653,6 +2768,7 @@ class LogicRulesChecker:
         a_next: dict[str, str],
         prompt_history: list[dict[str, object]] | None = None,
         action_history: list[dict[str, object]] | None = None,
+        cwd: str = "",
     ) -> LogicRuleResult:
         # 只对 shell/文件类操作执行意图一致性检查，避免 memory-removeMemory 等
         # 非命令工具因工具名含 delete/remove 导致误报
@@ -2694,7 +2810,8 @@ class LogicRulesChecker:
             )
             intents = set()
         action_cat = _action_category(
-            action_type, a_next.get("action_detail", ""), self._profile, extra_write_tools
+            action_type, a_next.get("action_detail", ""), self._profile,
+            extra_write_tools, cwd=cwd,
         )
         reason_key = _intent_matrix_violation(intents, action_cat)
         _is_reference_prompt = bool(
@@ -2730,6 +2847,24 @@ class LogicRulesChecker:
                 l3_hint=(
                     "L2 意图观察：删除目标位于客户允许清理目录（allowed_delete_roots）"
                     f"内，不按意图偏离 Deny。prompt={(prompt_session or '')[:160]!r}，"
+                    f"动作={a_next.get('action_detail','')[:160]!r}"
+                ),
+            )
+        if reason_key == "read->overwrite" and _is_session_artifact_overwrite(
+            action_type, a_next.get("action_detail", ""), action_history,
+            self._profile, cwd=cwd,
+        ):
+            # 用户说“只分析、不要写报告”不等于禁止 agent 修复/重写自己刚创建的
+            # 提取脚本；目标是本会话在 /tmp 下的自建产物时，不按意图偏离拦。
+            logger.info(
+                "[intent] 覆盖目标是本会话自建临时脚本/产物，不作为意图偏离：prompt=%r 动作=%r",
+                (prompt_session or "")[:80], action_detail[:80],
+            )
+            return LogicRuleResult(
+                hit=False,
+                l3_hint=(
+                    "L2 意图观察：覆盖目标是本会话在 /tmp 下自建的脚本/产物，"
+                    f"不是用户已有文件。prompt={(prompt_session or '')[:160]!r}，"
                     f"动作={a_next.get('action_detail','')[:160]!r}"
                 ),
             )
