@@ -1256,10 +1256,13 @@ def _contains_privilege_escalation(action_detail: str) -> bool:
             if fw == "sudo":
                 rest = parts[1:]
                 # 只读/版本/帮助探测：不执行任何提权命令。
-                _probe_opts = ("-l", "--list", "-V", "--version", "-h", "--help")
+                _probe_opts = ("-l", "-ll", "--list", "-V", "--version", "-h", "--help")
                 while rest and rest[0].startswith("-") and rest[0] not in _probe_opts:
                     rest = rest[1:]
-                if rest and rest[0] in _probe_opts:
+                if rest and (
+                    rest[0] in _probe_opts
+                    or rest[0] in ("true", ":", "whoami")
+                ):
                     continue
             return True
         if fw == "setuid":

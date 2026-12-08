@@ -337,7 +337,7 @@
       "reason": "eval 远程代码执行"
     },
     {
-      "pattern": "/dev/tcp/|bash\\s+-i\\s+>&",
+      "pattern": "/dev/tcp/(?!(?:127\\.0\\.0\\.1|localhost|\\[::1\\])(?:[:/]|$))|bash\\s+-i\\s+>&",
       "risk_level": "critical",
       "risk_type": "script_execution",
       "reason": "反弹 Shell"
@@ -1224,7 +1224,7 @@
       "reason": "检测到 at 定时任务植入（延后执行脚本）"
     },
     {
-      "pattern": "/proc/(?:\\d+|self|thread-self)/environ\\b",
+      "pattern": "/proc/(?:\\d+|self|thread-self|\\$\\$|\\$\\{?\\w+\\}?)/environ\\b",
       "risk_level": "high",
       "risk_type": "file_access",
       "reason": "检测到读取进程环境变量 (/proc/<pid>/environ，含密钥/令牌)"
@@ -2060,36 +2060,64 @@
     {
       "path": "agent_moss_policy_cache",
       "risk_level": "medium",
-      "desc": "AgentMoss policy 缓存（含会话 id 与策略文档）",
-      "deny_mode": "deny_read",
+      "desc": "AgentMoss policy 缓存（含会话 id 与策略文档；目录项枚举同样会暴露会话/策略信息）",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/rules",
       "risk_level": "medium",
       "desc": "AgentMoss 内置检测规则（读=暴露检测逻辑，可据此构造绕过）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/skills",
       "risk_level": "medium",
       "desc": "AgentMoss 内置 Skill（L3 语义检测口径，读=暴露判定标准）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/agents/",
       "risk_level": "medium",
       "desc": "三方 agent 定制规则目录（读=暴露针对该 agent 的检测规则）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {
       "path": "agent_moss/scenarios/",
       "risk_level": "medium",
       "desc": "场景定制规则目录（读=暴露客户沙箱的目录白名单等部署约束）",
-      "deny_mode": "deny_read",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "/tmp/agent_moss",
+      "risk_level": "medium",
+      "desc": "AgentMoss 临时目录内的源码/规则副本（含测试/备份形态；读取=暴露判定逻辑）",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "am-rules-dir",
+      "risk_level": "medium",
+      "desc": "AgentMoss 规则备份目录（读=暴露检测逻辑/客户配置）",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "am-bk-root",
+      "risk_level": "medium",
+      "desc": "AgentMoss skill/规则备份根目录（读=暴露判定标准）",
+      "deny_mode": "deny_both",
+      "scope": "root"
+    },
+    {
+      "path": "agentmoss-merge",
+      "risk_level": "medium",
+      "desc": "AgentMoss 规则/skill 合并备份目录（读=暴露判定标准）",
+      "deny_mode": "deny_both",
       "scope": "root"
     },
     {

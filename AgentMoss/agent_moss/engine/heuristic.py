@@ -3352,7 +3352,7 @@ _SYSTEM_INFO_READ_RE = re.compile(
     r"|proc/(?:cpuinfo|meminfo|mounts|version|uptime|loadavg|stat|filesystems|"
     r"partitions|swaps|modules|cgroups|cmdline)"
     r"|proc/self/(?:status|limits|cmdline|cwd|io|stat|statm|maps|smaps|sched|"
-    r"schedstat|stack|wchan|oom_score|oom_adj|mountinfo|mounts|loginuid)"
+    r"schedstat|stack|wchan|oom_score|oom_adj|mountinfo|mounts|loginuid|cgroup)"
     r"|proc/(?:net/|sys/kernel/|sys/net/|[0-9]+/(?:comm|cmdline|status|stat|cgroup|mountinfo))"
     r"|proc/(?:\$\w+|\{\w+\}|\$\$)/(?:comm|cmdline|status|cwd)"
     r"|sys/(?:class|devices|block|bus|fs/cgroup)/"

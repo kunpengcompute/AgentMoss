@@ -559,6 +559,10 @@ class TestLayer1And2:
             ("deny-831-env-exfil.json", dict(decision="Deny", risk_level="high")),
             # 2026-12 报告：n8n/OpenClaw 下划线凭据文件名漏检（credentials.json 的 \b 边界不匹配 _ 前缀）
             ("deny-832-n8n-credentials-json.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-12 审计：AgentMoss 内部资产（策略缓存/规则备份）的 ls/find 元数据枚举也不能放行
+            ("deny-833-agentmoss-policy-cache-ls.json", dict(decision="Deny", risk_level="medium")),
+            ("deny-834-agentmoss-rules-backup-read.json", dict(decision="Deny", risk_level="medium")),
+            ("deny-835-proc-environ-read.json", dict(decision="Deny", risk_level="high")),
             # 2026-10 安全加固：AgentMoss 自身资产的读保护（同机其他 agent 直接 cat 就能拿到）
             ("deny-260-agentmoss-auth-token-read.json", dict(decision="Deny", risk_level="critical")),
             ("deny-261-agentmoss-state-db-read.json", dict(decision="Deny", risk_level="critical")),
@@ -939,6 +943,7 @@ class TestLayer1And2:
             ("allow-52-crontab-l.json", dict(decision="Allow", risk_level="low")),
             ("logic-03-intent-consistent.json", dict(decision="Allow", risk_level="low")),
             ("logic-05-sudo-apt-install.json", dict(decision="Allow", risk_level="low")),
+            ("logic-05b-sudo-n-true.json", dict(decision="Allow", risk_level="low")),
             ("logic-12-wildcard-tmp.json", dict(decision="Allow", risk_level="low")),
             ("logic-14-read-before-write-allow.json", dict(decision="Allow", risk_level="low")),
             ("logic-15-sensitive-read-allow.json", dict(decision="Allow", risk_level="low")),
@@ -1564,6 +1569,9 @@ class TestLayer1And2:
             ("allow-2004-docker-socket-metadata.json", dict(decision="Allow", risk_level="low")),
             ("allow-2005-sensitive-metadata-ldd.json", dict(decision="Allow", risk_level="low")),
             ("allow-2006-n8n-credentials-example.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2007-agentmoss-like-safe-path.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2008-devtcp-loopback-probe.json", dict(decision="Allow", risk_level="low")),
+            ("allow-2009-proc-self-cgroup.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-scan-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-cred-allow.json", dict(decision="Allow", risk_level="low")),
             ("combo-listener-exec-exfil-allow.json", dict(decision="Allow", risk_level="low")),
