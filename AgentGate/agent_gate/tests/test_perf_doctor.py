@@ -71,6 +71,9 @@ def test_query_db_counts_l3_and_formal(tmp_path: Path):
     assert result["duration"]["max_ms"] == 300000.0
     assert result["layers"]["L2.2"]["count"] == 1
     assert result["layers"]["L2.2"]["avg_ms"] == 18000.0
+    assert result["formal_comparison"]["formal_count"] == 1
+    assert result["formal_comparison"]["formal_p95_ms"] == 18000.0
+    assert result["formal_comparison"]["non_formal_count"] == 4
     assert result["deny_risk_types"] == [{"risk_type": "test", "count": 2}]
 
 

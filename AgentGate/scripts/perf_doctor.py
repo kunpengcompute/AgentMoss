@@ -64,7 +64,8 @@ def fmt_ms(value) -> str:
 def pct(part: int, total: int) -> str:
     if total <= 0:
         return "—"
-    return f"{part / total * 100:.1f}%"
+    # 两位小数，避免 15612/15616 被四舍五入成看起来矛盾的 100.0%
+    return f"{part / total * 100:.2f}%"
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -365,6 +366,8 @@ def query_db(db: Path, since: str) -> dict:
     layer_expr = "COALESCE(tc.violated_layers, '[]')" if "violated_layers" in tc_cols else "'[]'"
     layer_counts: dict[str, int] = {"L2.2": 0, "L2.2-stateful": 0, "L3.1": 0}
     layer_durations: dict[str, list[float]] = {k: [] for k in layer_counts}
+    formal_durations: list[float] = []
+    non_formal_durations: list[float] = []
     for r in con.execute(
         f"SELECT {layer_expr} AS layers, {duration_expr} AS dur "
         f"FROM tool_calls tc WHERE {where_sql}", params,
@@ -374,6 +377,9 @@ def query_db(db: Path, since: str) -> dict:
             layers = []
         text = " ".join(str(x) for x in layers)
         dur = float(r["dur"]) if r["dur"] is not None else None
+        has_formal = "L2.2" in text or "L2.2-stateful" in text
+        if dur is not None:
+            (formal_durations if has_formal else non_formal_durations).append(dur)
         for key in layer_counts:
             if key in text:
                 layer_counts[key] += 1
@@ -386,6 +392,15 @@ def query_db(db: Path, since: str) -> dict:
             "p95_ms": percentile(vals, 0.95),
         }
         for key, vals in layer_durations.items()
+    }
+    out["formal_comparison"] = {
+        "formal_count": len(formal_durations),
+        "formal_p95_ms": percentile(formal_durations, 0.95),
+        "formal_avg_ms": round(statistics.mean(formal_durations), 1) if formal_durations else None,
+        "non_formal_count": len(non_formal_durations),
+        "non_formal_p95_ms": percentile(non_formal_durations, 0.95),
+        "non_formal_avg_ms": round(statistics.mean(non_formal_durations), 1)
+        if non_formal_durations else None,
     }
 
     # 慢 action_type / Deny risk_type
@@ -515,6 +530,7 @@ def build_conclusions(db: dict, health: list[dict], log: dict, config: dict) -> 
         return c
     called = int(l3.get("called") or 0)
     not_called = int(l3.get("not_called") or 0)
+    unknown = int(l3.get("unknown") or 0)
     if called > 0 and called / total >= 0.5:
         c.append(
             f"L3 实际调用 {called}/{total}（{pct(called,total)}），"
@@ -522,19 +538,40 @@ def build_conclusions(db: dict, health: list[dict], log: dict, config: dict) -> 
         )
     elif not_called > 0 and not_called / total >= 0.5:
         c.append(
-            f"L3 未实际调用 {not_called}/{total}（{pct(not_called,total)}）："
-            "L3 不是主要耗时来源，重点查排队/引擎/存储。"
+            f"L3 未实际调用 {not_called}/{total}（{pct(not_called,total)}）；"
+            f"另有未知 {unknown} 条（{pct(unknown,total)}）。L3 不是主要耗时来源。"
         )
     else:
-        c.append("L3 结局数据不足或缺失，不能仅凭平均耗时判定 L3 占比。")
+        c.append(
+            f"L3 结局数据不足：实际调用 {called}、未调用 {not_called}、未知 {unknown}；"
+            "不能仅凭平均耗时判定 L3 占比。"
+        )
     if avg and p95 and p95 >= avg * 2:
-        c.append(f"P95({fmt_ms(p95)}) 远高于平均({fmt_ms(avg)})：可能是少量超时/排队拖尾，不要只看平均值。")
+        c.append(
+            f"P95（{fmt_ms(p95)}）远高于平均（{fmt_ms(avg)}）："
+            "意思是 95% 请求不超过 P95，但少数请求特别慢，把平均值也拉高了；"
+            "应同时看 P95/P99/最大耗时，不要只看平均值。"
+        )
     queues = [
         float(s["executor_queue"]) for s in health
         if s.get("executor_queue") is not None
     ]
     if queues:
-        c.append(f"health 采样 executor_queue 最大 {max(queues):.0f}、平均 {statistics.mean(queues):.1f}；>0 说明线程池排过队。")
+        qmax = max(queues)
+        qavg = statistics.mean(queues)
+        if qmax <= 0:
+            c.append(
+                f"health 采样 {len(queues)} 次，executor_queue 最大 {qmax:.0f}、平均 {qavg:.1f}："
+                "本次采样窗口没有观察到线程池排队；这不等于高峰不排队，若客户在高峰出现 18s，"
+                "请把 --sample-seconds 调大或在高峰重跑。"
+            )
+        else:
+            c.append(
+                f"health 采样 {len(queues)} 次，executor_queue 最大 {qmax:.0f}、平均 {qavg:.1f}："
+                "观察到线程池排队，优先增加 AGENT_MOSS_EXECUTOR_WORKERS 或降低单请求耗时。"
+            )
+    else:
+        c.append("health 采样不可用：无法判断当前是否排队；请确认 AgentMoss health 端口可访问。")
     if log.get("slow_lines"):
         q = log.get("avg_queue_ms")
         w = log.get("avg_work_ms")
@@ -548,14 +585,38 @@ def build_conclusions(db: dict, health: list[dict], log: dict, config: dict) -> 
         c.append("未在日志中找到慢请求告警：检查日志级别/轮转/是否跑错进程。")
     else:
         c.append("未找到 AgentMoss 日志：排队拆分只能依赖 health 采样。")
-    layers = db.get("layers") or {}
-    formal = (layers.get("L2.2") or {}).get("count", 0) + (layers.get("L2.2-stateful") or {}).get("count", 0)
-    if formal:
-        f_avg = (layers.get("L2.2") or {}).get("avg_ms")
-        c.append(
-            f"L2.2 形式化命中 {formal} 条，命中请求平均 {fmt_ms(f_avg)}；"
-            "若 P95 明显高于非形式化请求，再确认是否串行锁/状态库争用。"
+    slow_types = db.get("slow_action_types") or []
+    if slow_types:
+        top = "、".join(
+            f"{row['action_type'] or '未知'}(平均{fmt_ms(row['avg_ms'])}, 最大{fmt_ms(row['max_ms'])})"
+            for row in slow_types[:5]
         )
+        c.append(f"最慢 action_type：{top}。先看这些工具是否集中在 L3/形式化/大脚本。")
+    formal_stats = db.get("formal_comparison") or {}
+    formal = int(formal_stats.get("formal_count") or 0)
+    if formal:
+        f_p95 = formal_stats.get("formal_p95_ms")
+        n_p95 = formal_stats.get("non_formal_p95_ms")
+        f_avg = formal_stats.get("formal_avg_ms")
+        n_avg = formal_stats.get("non_formal_avg_ms")
+        if f_p95 is not None and n_p95 is not None:
+            ratio = f_p95 / n_p95 if n_p95 else None
+            if ratio is not None and ratio >= 1.5:
+                c.append(
+                    f"形式化命中请求 P95 {fmt_ms(f_p95)} vs 非形式化 {fmt_ms(n_p95)}，"
+                    f"高 {ratio:.1f} 倍：形式化是可疑拖慢项。"
+                    "建议在测试环境对比关闭 L2.2-stateful 前后耗时；脚本无法从 DB 直接证明锁争用。"
+                )
+            else:
+                c.append(
+                    f"形式化命中请求 P95 {fmt_ms(f_p95)} vs 非形式化 {fmt_ms(n_p95)}，"
+                    "没有明显更高；当前数据不支持“形式化是主要瓶颈”。"
+                )
+        else:
+            c.append(
+                f"形式化命中 {formal} 条，平均 {fmt_ms(f_avg)}；"
+                "形式化/非形式化 P95 有一侧样本不足，暂不能下结论。"
+            )
     if config.get("findings"):
         for finding in config["findings"]:
             if "DISABLE_LLM" in finding and called > 0:
@@ -599,19 +660,40 @@ def render_markdown(report: dict) -> str:
         f"{dur.get('over_1s', 0)} / {dur.get('over_5s', 0)} / {dur.get('over_10s', 0)} / "
         f"{dur.get('over_30s', 0)} / {dur.get('over_60s', 0)} / {dur.get('over_300s', 0)}",
         "",
+        "> 平均 = 所有请求耗时的算术平均；P50/P95/P99 = 分别有 50%/95%/99% 的请求不超过该耗时。"
+        "P95 远高于平均，说明少数慢请求把平均拉高，排查时要同时看 P95/P99/最大耗时。",
+        "",
         "## 3. L3 占比",
         "",
         f"- L3 实际调用 / 未调用 / 未知：{db.get('l3_summary', {}).get('called', 0)} / "
         f"{db.get('l3_summary', {}).get('not_called', 0)} / {db.get('l3_summary', {}).get('unknown', 0)}",
+        f"- 占比：实际调用 {pct(int(db.get('l3_summary', {}).get('called', 0) or 0), int(db.get('total') or 0))} / "
+        f"未调用 {pct(int(db.get('l3_summary', {}).get('not_called', 0) or 0), int(db.get('total') or 0))} / "
+        f"未知 {pct(int(db.get('l3_summary', {}).get('unknown', 0) or 0), int(db.get('total') or 0))}",
     ]
     for row in db.get("l3_outcomes") or []:
         lines.append(f"- {row['outcome']}：{row['count']} 条，平均 {fmt_ms(row['avg_ms'])}")
     lines += ["", "## 4. 层与慢请求", ""]
     for key, val in (db.get("layers") or {}).items():
         lines.append(f"- {key}：{val.get('count', 0)} 条，平均 {fmt_ms(val.get('avg_ms'))}，P95 {fmt_ms(val.get('p95_ms'))}")
+    formal = db.get("formal_comparison") or {}
+    if formal.get("formal_count"):
+        lines.append(
+            f"- 形式化对比：命中 {formal.get('formal_count')} 条，P95 {fmt_ms(formal.get('formal_p95_ms'))}；"
+            f"非形式化 {formal.get('non_formal_count')} 条，P95 {fmt_ms(formal.get('non_formal_p95_ms'))}"
+        )
+    for row in (db.get("slow_action_types") or [])[:5]:
+        lines.append(
+            f"- 慢 action_type：{row.get('action_type') or '未知'}，{row.get('count')} 条，"
+            f"平均 {fmt_ms(row.get('avg_ms'))}，最大 {fmt_ms(row.get('max_ms'))}"
+        )
     if health:
-        qmax = max((s.get("executor_queue") is not None, s.get("executor_queue") or 0) for s in health)
-        lines.append(f"- health 采样 {len(health)} 次，executor_queue 最大 {qmax[1]}；状态：{health[-1].get('status')}")
+        qmax = max((s.get("executor_queue") or 0) for s in health)
+        qavg = statistics.mean([(s.get("executor_queue") or 0) for s in health])
+        lines.append(
+            f"- health 采样 {len(health)} 次，executor_queue 最大 {qmax:.0f}、平均 {qavg:.1f}；"
+            f"状态：{health[-1].get('status')}"
+        )
     lines.append(f"- 慢请求日志：{log.get('slow_lines', 0)} 条"
                  f"（排队均值 {fmt_ms(log.get('avg_queue_ms'))}，计算均值 {fmt_ms(log.get('avg_work_ms'))}）")
     lines += ["", "## 5. 误报健康度", ""]
