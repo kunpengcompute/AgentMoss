@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def _load_doctor():
-    path = Path(__file__).resolve().parents[2] / "scripts" / "perf_doctor.py"
+    path = Path(__file__).resolve().parents[1] / "scripts" / "perf_doctor.py"
     spec = importlib.util.spec_from_file_location("perf_doctor_for_test", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
