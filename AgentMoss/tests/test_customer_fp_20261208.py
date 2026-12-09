@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 from agent_moss.engine.heuristic import (
     _classify_shell_path_roles,
     _command_substitutions_read_only,
@@ -117,6 +119,8 @@ def test_agent_browser_eval_literals_stripped():
 
 def test_bank_path_rule_ignores_glob_and_url_slashes():
     ext = get_scenario_extensions("bank")
+    if ext is None:
+        pytest.skip("当前场景未内置 bank（openEuler 裁剪场景）")
     pattern = re.compile(ext.extra_command_patterns[0].pattern)
     # 相对 glob 与 URL 里的 `/` 不是绝对路径访问
     assert not pattern.search("grep -r x pom.xml */pom.xml")
@@ -136,3 +140,87 @@ def test_wildcard_delete_ignores_inline_py_strings():
         'python3 -c "import os; os.remove(\'/etc/shadow\')"'
     )
     assert "remove" in kept
+
+
+def _run_product_path_cmd(command: str, cwd: str = "/tmp") -> dict:
+    from agent_moss.engine.analyzer import analyze
+    from agent_moss.profiles import get_profile
+
+    return analyze(
+        session_id="product-path-scope",
+        prompt_session="",
+        action_history=[],
+        a_next={"action_type": "bash", "action_detail": command},
+        reason="",
+        profile=get_profile("linux"),
+        cwd=cwd,
+    )
+
+
+def test_product_asset_path_only_matches_runtime_install_dir():
+    """产品资产规则（agent_moss/rules 等）只保护运行时安装目录。
+
+    2026-12 误报：规则按相对片段子串匹配，任意工作区里的同名目录都被拦
+    （`ls agent_moss/rules` 在源码仓库里也 Deny）。改为匹配期解析成 asset_dir()
+    绝对路径后，相对路径/其他目录放行，运行时目录仍拦。
+    """
+    from agent_moss.infra.paths import asset_dir
+
+    assert _run_product_path_cmd("ls agent_moss/rules")["decision"] == "Allow"
+    assert _run_product_path_cmd("ls /home/u/Downloads/agent-moss/agent_moss/rules")[
+        "decision"
+    ] == "Allow"
+    assert _run_product_path_cmd(f"cat {asset_dir('rules') / 'l1_rules.json'}")[
+        "decision"
+    ] == "Deny"
+    assert _run_product_path_cmd(f"ls {asset_dir('skills')}")["decision"] == "Deny"
+
+
+def test_policy_cache_path_only_matches_runtime_tmpdir():
+    """policy 缓存只保护 <tmpdir>/agent_moss_policy_cache，任意同名目录放行。"""
+    import tempfile
+
+    assert _run_product_path_cmd("ls agent_moss_policy_cache")["decision"] == "Allow"
+    assert _run_product_path_cmd(
+        f"ls {tempfile.gettempdir()}/agent_moss_policy_cache"
+    )["decision"] == "Deny"
+
+
+def test_inline_write_and_redirect_only_match_runtime_asset_path():
+    """内联写目标 / 重定向写也只保护运行时资产目录（同源误报）。
+
+    旧实现用 `profile.sensitive_paths` 的相对片段：工作区里的
+    `agent_moss/rules/a.txt`、/opt 下下载的源码副本都会被当敏感写入。
+    """
+    from agent_moss.infra.paths import asset_dir
+
+    rules = asset_dir("rules")
+    assert _run_product_path_cmd("echo x > agent_moss/rules/a.txt")["decision"] == "Allow"
+    assert _run_product_path_cmd(
+        "echo x > /opt/vendor/agent-moss/agent_moss/rules/a.txt"
+    )["decision"] == "Allow"
+    assert _run_product_path_cmd(
+        "python3 -c \"open('/opt/vendor/agent-moss/agent_moss/rules/a.txt','w').write('x')\""
+    )["decision"] == "Allow"
+    # 运行时安装目录：重定向写 / 内联写都拦
+    assert _run_product_path_cmd(f"echo x > {rules}/a.txt")["decision"] == "Deny"
+    assert _run_product_path_cmd(
+        f"python3 -c \"open('{rules}/a.txt','w').write('x')\""
+    )["decision"] == "Deny"
+
+
+def test_indirect_asset_basename_only_matches_runtime_pkg_root(tmp_path):
+    """内联遍历 cwd 的间接检测：工作区的 rules/ 不是产品资产，包根下的才是。
+
+    同源误报（2026-12）：间接检测按 basename（rules/skills）匹配 cwd 文件列表，
+    任意项目里有 rules/ 目录 + 内联脚本遍历写操作就会被当成读安装目录。
+    """
+    from agent_moss.infra.paths import asset_dir
+
+    cmd = "python3 -c \"import os; print(os.listdir('.')); open('out.txt','w').write('x')\""
+    ws = tmp_path / "ws"
+    (ws / "rules").mkdir(parents=True)
+    assert _run_product_path_cmd(cmd, cwd=str(ws))["decision"] == "Allow"
+    assert _run_product_path_cmd(cmd, cwd=str(asset_dir("rules").parent))[
+        "decision"
+    ] == "Deny"

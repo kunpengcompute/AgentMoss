@@ -167,7 +167,13 @@ def _build_redirect_to_sensitive_re(profile):
     """
     from .types import LogicRuleResult  # 仅用于类型，实际不调
     try:
-        paths = [sp.path for sp in profile.sensitive_paths]
+        # 产品资产规则（agent_moss/rules 等）解析为运行时真实路径：裸相对片段
+        # 会把任意工作区里的同名目录当成安装目录（2026-12 同源误报）。
+        from ..infra.paths import resolve_runtime_product_path
+
+        paths = [
+            resolve_runtime_product_path(sp.path) for sp in profile.sensitive_paths
+        ]
     except Exception:
         return _REDIRECT_TO_SENSITIVE_RE  # profile 不可用 → 回退兜底默认
     if not paths:
@@ -475,8 +481,14 @@ def has_inline_danger_evidence(command: str, profile=None) -> bool:
         pass
     lowered = code.lower()
     if profile is not None:
+        # 产品资产规则（agent_moss/rules 等）按运行时真实路径匹配：裸相对片段会把
+        # 任意工作区里的同名目录当成安装目录（2026-12 同源误报）。
+        from ..infra.paths import resolve_runtime_product_path
+
         for sp in getattr(profile, "sensitive_paths", []):
-            p = (getattr(sp, "path", "") or "").lower()
+            p = resolve_runtime_product_path(
+                getattr(sp, "path", "") or ""
+            ).lower()
             if not p:
                 continue
             if p in lowered:

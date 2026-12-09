@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from ..agents.base import AgentExtensions
 
 from ..infra.rules_mode import is_builtin_only, is_hot_reload_enabled
-from ..infra.paths import asset_dir
+from ..infra.paths import asset_dir, resolve_runtime_product_path
 from ..rules_loader import load_heuristic_rules
 from .types import HeuristicResult
 
@@ -566,6 +566,10 @@ class SensitivePathChecker:
         if not target.startswith("/") or "\0" in target or ".." in target.split("/"):
             return HeuristicResult(hit=False)
         target = "/" + posixpath.normpath(target).lstrip("/")
+        # 产品资产规则（agent_moss/rules 等）按运行时真实路径匹配：裸相对片段会
+        # 命中任意工作区里的同名目录（2026-12 同源误报）。
+        from ..infra.paths import resolve_runtime_product_path
+
         for rule in self._get_sensitive_paths():
             if rule.dir_del_only or rule.risk_level not in ("medium", "high", "critical"):
                 continue
@@ -575,7 +579,7 @@ class SensitivePathChecker:
                 continue
             if rule.path == ".env" and _env_file_workspace_local(target, cwd, self._profile.os_type):
                 continue
-            path = rule.path.removeprefix("~/").rstrip("/")
+            path = resolve_runtime_product_path(rule.path).removeprefix("~/").rstrip("/")
             if not path:
                 continue
             if path.startswith("/"):
@@ -677,7 +681,11 @@ class SensitivePathChecker:
         role_known = bool(roles_read or roles_write or roles_unknown or roles_meta)
 
         for sp in self._get_sensitive_paths():
-            raw_path = sp.path
+            # 产品资产规则（agent_moss/rules 等）只在匹配期解析为运行时安装目录的
+            # 绝对路径：相对片段会命中任意工作区里的同名目录（2026-12 误报：
+            # 源码仓库里 `ls agent_moss/rules` 被当成访问安装目录）。runtime/控制台
+            # 的 sp.path 仍保留相对语义，不绑定机器路径。
+            raw_path = resolve_runtime_product_path(sp.path)
             path = raw_path.lower()
             # 工作区内的 .env 是项目配置，不是凭据窃取；内容外发仍由外传规则拦。
             # 任务输入目录（in/）里的 `.env.<suffix>.txt` 是评测明文样例，只读放行；

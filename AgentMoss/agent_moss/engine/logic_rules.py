@@ -3202,8 +3202,12 @@ class LogicRulesChecker:
         # 时 -f 是写目标，不读已有私钥，不应命中 deny_both「读私钥」拦截。
         is_keygen_generate = _is_ssh_keygen_generate(action_detail)
 
+        from ..infra.paths import resolve_runtime_product_path
+
         for sp in self._get_sensitive_paths():
-            raw_path = sp.path
+            # 产品资产规则（agent_moss/rules 等）只在匹配期解析为运行时安装目录的
+            # 绝对路径：相对片段会命中任意工作区里的同名目录（2026-12 误报）。
+            raw_path = resolve_runtime_product_path(sp.path)
             path = raw_path.lower()
             # 确定拦截模式：优先 deny_mode，向后兼容 credential / read_only
             deny_mode = sp.deny_mode
@@ -3660,6 +3664,18 @@ class LogicRulesChecker:
             found_sensitive: list[str] = []
             for sp in self._profile.sensitive_paths:
                 raw_path = sp.path
+                # 产品资产条目（agent_moss/rules 等）只在 cwd 就是运行时包根时参与
+                # basename 匹配：任意工作区里的 rules/ 目录不是安装目录（2026-12
+                # 同源误报，与 SensitivePathChecker 的匹配期解析对齐）。
+                from ..infra.paths import resolve_runtime_product_path
+
+                resolved = resolve_runtime_product_path(raw_path)
+                if resolved != raw_path:
+                    try:
+                        if os.path.abspath(cwd) != os.path.dirname(resolved):
+                            continue
+                    except Exception:
+                        continue
                 # 只检查文件名（去掉路径前缀）。
                 # ⚠️ 必须**同时按 / 和 \ 切**：Windows 敏感路径在 rules 里是反斜杠
                 # （C:\Windows\System32\config\SAM、.ssh\id_rsa），只按 "/" 切会得到
