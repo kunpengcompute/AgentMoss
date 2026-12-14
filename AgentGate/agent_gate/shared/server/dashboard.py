@@ -150,11 +150,28 @@ async def get_stats(repo=Depends(get_repo)):
         elif row["decision"] == "Deny":
             deny_count = row["c"]
 
-    # Average analysis duration
+    # Average analysis duration（实时 L1/L2，不含异步 L3）
     avg_dur = db.execute(
         "SELECT AVG(analysis_duration_ms) as avg_dur FROM tool_calls"
     ).fetchone()
     avg_duration = round(avg_dur["avg_dur"] or 0, 1)
+
+    # 含异步 L3 的平均总耗时（只统计异步真正完成的 Allow/Deny，且耗时为正值）。
+    # 与 collect 脚本口径一致：error 行没有异步耗时，混进来会把平均值拉低。
+    avg_total_row = db.execute(
+        "SELECT AVG(analysis_duration_ms + l3_async_duration_ms) "
+        "AS avg_total, COUNT(*) AS n FROM tool_calls "
+        "WHERE l3_async_decision IN ('Allow', 'Deny') "
+        "AND l3_async_duration_ms > 0"
+    ).fetchone()
+    avg_total_duration = round(avg_total_row["avg_total"] or 0, 1)
+    l3_async_count = int(avg_total_row["n"] or 0)
+    avg_l3_row = db.execute(
+        "SELECT AVG(l3_async_duration_ms) AS avg_l3 FROM tool_calls "
+        "WHERE l3_async_decision IN ('Allow', 'Deny') "
+        "AND l3_async_duration_ms > 0"
+    ).fetchone()
+    avg_l3_duration = round(avg_l3_row["avg_l3"] or 0, 1)
 
     # Risk level distribution
     risk_levels = db.execute(
@@ -168,6 +185,19 @@ async def get_stats(repo=Depends(get_repo)):
         "JOIN agents a ON s.agent_id = a.id GROUP BY a.agent_type"
     ).fetchall()
 
+    # 异步 L3 判定分布（默认关闭；只审计，不改变实时 decision）。
+    l3_async_rows = db.execute(
+        "SELECT COALESCE(NULLIF(l3_async_decision, ''), 'pending') AS d, "
+        "COUNT(*) AS c FROM tool_calls WHERE l3_async_id != '' GROUP BY d"
+    ).fetchall()
+    l3_async_counts = {r["d"]: r["c"] for r in l3_async_rows}
+    # 与 collect/doctor 的口径对齐：未入队的记录单独一项，而不是从分布里消失。
+    not_enqueued_row = db.execute(
+        "SELECT COUNT(*) AS c FROM tool_calls WHERE l3_async_id = ''"
+    ).fetchone()
+    if not_enqueued_row and int(not_enqueued_row["c"] or 0) > 0:
+        l3_async_counts["not_enqueued"] = int(not_enqueued_row["c"])
+
     return {
         "total_agents": total_agents,
         "total_sessions": total_sessions,
@@ -176,8 +206,12 @@ async def get_stats(repo=Depends(get_repo)):
         "allow_count": allow_count,
         "deny_count": deny_count,
         "avg_analysis_duration_ms": avg_duration,
+        "avg_total_duration_ms": avg_total_duration,
+        "avg_l3_async_duration_ms": avg_l3_duration,
+        "l3_async_count": l3_async_count,
         "risk_levels": {r["risk_level"]: r["c"] for r in risk_levels},
         "agent_types": {r["agent_type"]: r["c"] for r in agent_types},
+        "l3_async": l3_async_counts,
     }
 
 
@@ -222,6 +256,8 @@ async def get_recent_calls(
         "risk_level": "tc.risk_level",
         "analysis_duration_ms": "tc.analysis_duration_ms",
         "reason": "tc.reason",
+        "l3_async_decision": "tc.l3_async_decision",
+        "l3_async_duration_ms": "tc.l3_async_duration_ms",
     }
     sort_col = sort_columns.get(sort_by, "tc.called_at")
     direction = "ASC" if sort_dir.lower() == "asc" else "DESC"
@@ -585,7 +621,7 @@ table.select-mode .col-check { display:table-cell; width:34px; min-width:34px; }
   <div class="card"><div class="label" data-i18n="toolCalls">Tool Calls</div><div class="value" id="stat-calls">-</div></div>
   <div class="card"><div class="label" data-i18n="allow">Allow</div><div class="value" style="color:var(--green)" id="stat-allow">-</div></div>
   <div class="card"><div class="label" data-i18n="deny">Deny</div><div class="value" style="color:var(--red)" id="stat-deny">-</div></div>
-  <div class="card"><div class="label" data-i18n="avgLatency">Avg Latency</div><div class="value" id="stat-latency">-</div></div>
+  <div class="card"><div class="label" data-i18n="avgLatency">Avg Latency</div><div class="value" id="stat-latency">-</div><div id="stat-latency-sub" style="font-size:11px;color:var(--muted);margin-top:2px"></div></div>
   <div class="card" style="grid-column:span 2">
     <div class="label" data-i18n="riskDistribution">Risk Distribution</div>
     <div class="risk-bar" id="risk-bar"></div>
@@ -672,6 +708,7 @@ table.select-mode .col-check { display:table-cell; width:34px; min-width:34px; }
         <th class="sortable" data-sort="command" data-i18n="command">Command</th>
         <th class="sortable" data-sort="decision" data-i18n="decision">Decision</th>
         <th class="sortable" data-sort="risk_level" data-i18n="risk">Risk</th>
+        <th class="sortable" data-sort="l3_async_decision" data-i18n="asyncL3">Async L3</th>
         <th class="sortable" data-sort="analysis_duration_ms" data-i18n="latency">Latency</th>
         <th class="sortable" data-sort="reason" data-i18n="reason">Reason</th>
         <th data-i18n="detail">Detail</th>
@@ -753,6 +790,8 @@ const I18N = {
   allow: ['Allow', '放行'],
   deny: ['Deny', '拦截'],
   avgLatency: ['Avg Latency', '平均耗时'],
+  latencyNoAsync: ['Async L3 not enabled', '未启用异步 L3'],
+  latencyWithAsync: ['With async L3 ({count}): {total}', '含异步 L3（{count} 条）：{total}'],
   riskDistribution: ['Risk Distribution', '风险分布'],
   storageClear: ['Clear History', '清理历史记录'],
   recentCalls: ['Recent Calls', '最近调用'],
@@ -817,6 +856,8 @@ const I18N = {
   riskHigh: ['High', '高危'],
   riskCritical: ['Critical', '严重'],
   noToolCalls: ['No tool calls yet', '暂无调用记录'],
+  asyncL3: ['Async L3', '异步 L3'],
+  asyncPending: ['pending', '分析中'],
   viewChain: ['View Attack Chain', '查看攻击链'],
   selectedCount: ['{count} selected', '已选 {count} 项'],
   noAgents: ['No agents registered yet', '暂无注册的智能体'],
@@ -880,6 +921,15 @@ const I18N = {
   detailSessionCwd: ['Session CWD', '会话 CWD'],
   detailOs: ['OS', '操作系统'],
   detailL3Outcome: ['L3 Outcome', 'L3 结局'],
+  detailAsyncL3: ['Async L3 (audit only)', '异步 L3（仅审计）'],
+  detailAsyncTask: ['Async Task', '异步任务'],
+  detailAsyncDecision: ['Async Decision', '异步判定'],
+  detailAsyncOutcome: ['Async L3 Outcome', '异步 L3 结局'],
+  detailAsyncRiskLevel: ['Async Risk Level', '异步风险等级'],
+  detailAsyncRiskType: ['Async Risk Type', '异步风险类型'],
+  detailAsyncReason: ['Async Reason', '异步原因'],
+  detailAsyncDuration: ['Async Duration', '异步耗时'],
+  detailAsyncCompletedAt: ['Async Completed At', '异步完成时间'],
   detailDegraded: ['Degraded', 'L3 降级'],
   detailStorageDegraded: ['Storage Degraded', '存储降级'],
   detailEvidence: ['Evidence', '证据'],
@@ -1138,7 +1188,9 @@ const COL_DEFAULT_KEY = 'agentgate-calls-colwidths-default-v1';
 // 代码级默认列宽（2026-12-03 按客户当前调好的状态固化）：
 // 顺序与表头一致（第 0 项是勾选框列，固定不拖）；新浏览器/新部署没有
 // localStorage 默认值时回退到这组宽度。
-const DEFAULT_COL_WIDTHS = [0, 82, 94, 163, 178, 374, 73, 73, 166, 351, 66, 101];
+// 新增 Async L3 列后（插在 Risk 与 Latency 之间），在索引 8 插入与
+// Decision 相同的宽度 73，其余原列宽保持不变。
+const DEFAULT_COL_WIDTHS = [0, 82, 94, 163, 178, 374, 73, 73, 73, 166, 351, 66, 101];
 let _defaultColWidths = [];
 let _colThs = [];
 let _resizeClickGuard = 0;
@@ -1192,6 +1244,19 @@ function _saveColumnWidths() {
   } catch (e) { /* localStorage unavailable */ }
 }
 
+function _migrateColumnWidths(widths, targetLen) {
+  if (!widths) return widths;
+  const arr = Array.isArray(widths)
+    ? widths.slice()
+    : Object.keys(widths).sort((a, b) => Number(a) - Number(b)).map(k => widths[k]);
+  // 旧版 12 列（含勾选框）→ 新版 13 列：在索引 8 插入 Decision 宽度。
+  if (arr.length && arr.length === targetLen - 1) {
+    const decisionW = parseInt(arr[6], 10) || 73;
+    arr.splice(8, 0, decisionW);
+  }
+  return arr;
+}
+
 function _initColumnResize() {
   const table = document.getElementById('recent-calls');
   if (!table || table.dataset.colResizeInit) return;
@@ -1203,6 +1268,9 @@ function _initColumnResize() {
   let savedDefaults = {};
   try { saved = JSON.parse(localStorage.getItem(COL_WIDTH_KEY) || '{}') || {}; } catch (e) { saved = {}; }
   try { savedDefaults = JSON.parse(localStorage.getItem(COL_DEFAULT_KEY) || '{}') || {}; } catch (e) { savedDefaults = {}; }
+  // 新增列后旧保存值按索引会错位：迁移为当前列数，原列宽不丢。
+  saved = _migrateColumnWidths(saved, ths.length);
+  savedDefaults = _migrateColumnWidths(savedDefaults, ths.length);
   // 没有显式设过默认时，把用户当前已拖好的宽度直接视为默认（下次重置回到这里）。
   if (!Object.keys(savedDefaults).length && Object.keys(saved).length) {
     savedDefaults = saved;
@@ -1502,6 +1570,15 @@ function updateStats(s) {
   _setText('stat-allow', s.allow_count);
   _setText('stat-deny', s.deny_count);
   _setText('stat-latency', s.avg_analysis_duration_ms + 'ms');
+  _setText(
+    'stat-latency-sub',
+    s.l3_async_count
+      ? tr('latencyWithAsync', {
+          count: s.l3_async_count,
+          total: s.avg_total_duration_ms + 'ms',
+        })
+      : tr('latencyNoAsync')
+  );
 
   // Risk bar
   const rl = s.risk_levels || {};
@@ -1523,6 +1600,12 @@ function fmtTime(ts) {
   if (isNaN(d.getTime())) return (ts||'').substring(11,19);
   return d.toLocaleTimeString(_lang === 'zh' ? 'zh-CN' : 'en-US', {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 }
+function _displayReason(r) {
+  if (r.l3_async_decision) {
+    return `异步 L3（仅审计）：${r.l3_async_reason || r.reason || '-'}`;
+  }
+  return r.reason || '-';
+}
 function updateRecent(data, force) {
   const tb = document.getElementById('recent-table');
   const key = JSON.stringify(data);
@@ -1533,7 +1616,7 @@ function updateRecent(data, force) {
   _lastRecentKey = key;
   _currentPageRows = data.slice();           // 复制时读这份原始数据，不读 DOM
 
-  const cols = _selectMode !== 'none' ? 12 : 11;
+  const cols = _selectMode !== 'none' ? 13 : 12;
   if (!data.length) {
     tb.innerHTML = `<tr><td colspan="${cols}" class="empty">${escapeHtml(tr('noToolCalls'))}</td></tr>`;
     updateCopyBar();
@@ -1549,8 +1632,9 @@ function updateRecent(data, force) {
       <td class="command-cell" title="${escapeHtml(r.command||'')}">${escapeHtml(r.command||'')}</td>
       <td>${badge(r.decision)}</td>
       <td>${r.risk_level ? badge(r.risk_level) : '-'}</td>
-      <td style="font-size:12px;color:var(--muted)">${r.analysis_duration_ms||0}ms</td>
-      <td class="reason-cell" title="${escapeHtml(r.reason||'')}">${evidenceBadges(r)}${statusBadges(r)}${escapeHtml(r.reason||'-')}</td>
+      <td>${r.l3_async_decision ? `<span class="badge ${r.l3_async_decision === 'Deny' ? 'badge-deny' : (r.l3_async_decision === 'Allow' ? 'badge-allow' : 'badge-medium')}">${escapeHtml(r.l3_async_decision)}</span>` : (r.l3_async_id ? `<span class="badge badge-medium">${escapeHtml(tr('asyncPending'))}</span>` : '-')}</td>
+      <td style="font-size:12px;color:var(--muted)">${r.analysis_duration_ms||0}ms${r.l3_async_duration_ms ? ` (异步L3 ${(r.l3_async_duration_ms/1000).toFixed(1)}s)` : (r.l3_async_id && !r.l3_async_decision ? ' (异步L3 …)' : '')}</td>
+      <td class="reason-cell" title="${escapeHtml(_displayReason(r))}">${evidenceBadges(r)}${statusBadges(r)}${escapeHtml(_displayReason(r))}</td>
       <td><a href="#" class="ag-detail-link" data-detail="${idx}">${escapeHtml(tr('detail'))}</a></td>
       <td>${parseChainGraphFromRow(r) ? `<button class="ag-chain-btn" data-chain="${idx}">${escapeHtml(tr('viewChain'))}</button>` : ''}</td>
     </tr>
@@ -2079,6 +2163,17 @@ function buildDetailPayload(row) {
     reason: resp.reason || row.reason || '',
     source: resp.source || '',
     l3_outcome: resp.l3_outcome || '',
+    // 异步 L3 结果在 tool_calls 顶层列，不在 moss_response 里。
+    l3_async_id: row.l3_async_id ?? '',
+    l3_async_decision: row.l3_async_decision ?? '',
+    l3_async_outcome: row.l3_async_outcome ?? '',
+    l3_async_reason: row.l3_async_reason ?? '',
+    l3_async_risk_level: row.l3_async_risk_level ?? '',
+    l3_async_risk_type: row.l3_async_risk_type ?? '',
+    l3_async_duration_ms: row.l3_async_duration_ms ?? null,
+    // 与 called_at 一样按本地时区展示；原始 JSON 里仍保留数据库 UTC 值。
+    l3_async_completed_at: row.l3_async_completed_at
+      ? fmtTimeFull(row.l3_async_completed_at) : null,
     degraded: Array.isArray(resp.degraded) ? resp.degraded : [],
     ask_recommended: !!resp.ask_recommended,
     ask_reason: resp.ask_reason || '',
@@ -2123,6 +2218,24 @@ function openDetailModal(row) {
     + _detailKv(tr('detailAskReason'), d.ask_reason)
     + _detailKv(tr('reason'), d.reason)
     + '</div></div>');
+
+  // 异步 L3：默认关闭；开启后实时响应先返回，结果由 AgentGate 回填。
+  // 详情必须单独展示，否则只能看到表格里的一个 badge，排查时看不到原因。
+  if (d.l3_async_id || d.l3_async_decision) {
+    const asyncDecision = d.l3_async_decision || tr('asyncPending');
+    const asyncDuration = d.l3_async_duration_ms
+      ? Math.round(d.l3_async_duration_ms) + 'ms' : '';
+    sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailAsyncL3')) + '</h4><div class="detail-kv">'
+      + _detailKv(tr('detailAsyncTask'), d.l3_async_id)
+      + _detailKv(tr('detailAsyncDecision'), asyncDecision)
+      + _detailKv(tr('detailAsyncOutcome'), d.l3_async_outcome)
+      + _detailKv(tr('detailAsyncRiskLevel'), d.l3_async_risk_level)
+      + _detailKv(tr('detailAsyncRiskType'), d.l3_async_risk_type ? riskTypeLabel(d.l3_async_risk_type) : '')
+      + _detailKv(tr('detailAsyncReason'), d.l3_async_reason)
+      + _detailKv(tr('detailAsyncDuration'), asyncDuration)
+      + _detailKv(tr('detailAsyncCompletedAt'), d.l3_async_completed_at)
+      + '</div></div>');
+  }
 
   sections.push('<div class="detail-section"><h4>' + escapeHtml(tr('detailAction')) + '</h4><div class="detail-kv">'
     + _detailKv(tr('tool'), d.tool_name)
@@ -2257,6 +2370,14 @@ function buildCopyPayload(rows, fmt) {
         attack_chain: attackChainFromRow(r),
         degraded: Array.isArray(resp.degraded) ? resp.degraded : [],
         l3_outcome: resp.l3_outcome ?? '',
+        l3_async_id: r.l3_async_id ?? '',
+        l3_async_decision: r.l3_async_decision ?? '',
+        l3_async_outcome: r.l3_async_outcome ?? '',
+        l3_async_reason: r.l3_async_reason ?? '',
+        l3_async_risk_level: r.l3_async_risk_level ?? '',
+        l3_async_risk_type: r.l3_async_risk_type ?? '',
+        l3_async_duration_ms: r.l3_async_duration_ms ?? null,
+        l3_async_completed_at: r.l3_async_completed_at ?? null,
       };
     }), null, 2);
   }
@@ -2265,7 +2386,9 @@ function buildCopyPayload(rows, fmt) {
     'Risk Type','Violated Layers','Action Detail','User Prompt','CWD','Session CWD',
     'OS','Degraded','L3 Outcome','Attack Chain','Attack Chain JSON',
     'Source','Ask Recommended','Ask Reason','Action Desc','Storage Degraded',
-    'Evidence',
+    'Evidence','Async L3 Decision','Async L3 Outcome','Async L3 Reason',
+    'Async L3 Risk Level','Async L3 Risk Type','Async L3 Latency',
+    'Async L3 Completed At',
   ].join('\t');
   const lines = rows.map(r => {
     const resp = parseMossResponse(r);
@@ -2297,6 +2420,13 @@ function buildCopyPayload(rows, fmt) {
       resp.action_desc || '-',
       r.storage_degraded ? 'true' : 'false',
       (Array.isArray(resp.evidence) && resp.evidence.length) ? JSON.stringify(resp.evidence) : '-',
+      r.l3_async_decision || '-',
+      r.l3_async_outcome || '-',
+      r.l3_async_reason || '-',
+      r.l3_async_risk_level || '-',
+      r.l3_async_risk_type || '-',
+      r.l3_async_duration_ms ? Math.round(r.l3_async_duration_ms) + 'ms' : '-',
+      r.l3_async_completed_at ? fmtTimeFull(r.l3_async_completed_at) : '-',
     ].map(cell).join('\t');
   });
   return [header, ...lines].join('\n');

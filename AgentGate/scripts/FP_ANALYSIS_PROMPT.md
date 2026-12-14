@@ -169,6 +169,7 @@
 - `source_available`：本次是否提供了源码；没有源码时填 false，`source_location`/`source_evidence`/`patch_proposal`/`regression_test` 留空，分类照做。
 - `source_unverified`：有源码但定位不到、版本不匹配或代码被编译时填 true，不能编造。
 - `context_limited` / `prompt_limited`：从 `denials.jsonl` 原样带入；为 true 时不能假设更早历史或多轮授权。
+- `l3_async_*`：异步 L3 的**审计结论**，不改变实时 `decision`。分类以实时 Deny 为准；`l3_async_decision=Deny` 但实时 `Allow` 的条目不在这批 Deny 里，不能混入 `fp_findings.jsonl`；需要时单独看 `manifest.summary.l3_async`。
 - `policy_ambiguous`：场景规则与说明冲突、客户意图不明确时填 true，并优先按保守分类处理。
 - `engine_fp` 在 `source_available=true` 时必须尽量填 `source_location`、`source_evidence`、`patch_proposal`、`regression_test`。
 - `insufficient_data` 必须在 `reason` 里写明缺什么。

@@ -46,7 +46,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SCRIPT_VERSION = "1.3"
+SCRIPT_VERSION = "1.4"
 BANK_NOTE = """\
 bank 场景的关键约束（来自 scenarios/bank/rules.json，包内已带快照）：
 - 只允许写/删/改 /home/sandbox、/opt/sandbox、/tmp；
@@ -697,6 +697,76 @@ def build_summary(con: sqlite3.Connection, tc_cols: set[str],
         "outcomes": dict(sorted(outcomes.items(), key=lambda kv: (-kv[1]["count"], kv[0]))),
     }
 
+    # L3 异步审计（2026-12）：统计全部记录，不只看 Deny。异步判 Deny 不会
+    # 改变实时 decision，所以必须单独统计，否则会误以为这一段没有风险。
+    l3_async = {"available": False}
+    if "l3_async_decision" in tc_cols:
+        async_dur_expr = (
+            "tc.l3_async_duration_ms" if "l3_async_duration_ms" in tc_cols else "NULL"
+        )
+        async_decisions: dict[str, int] = {}
+        async_avg_map: dict[str, float | None] = {}
+        for r in con.execute(
+            f"SELECT COALESCE(tc.l3_async_decision, '') AS d, COUNT(*) AS n, "
+            f"AVG(CASE WHEN {async_dur_expr} > 0 THEN {async_dur_expr} END) AS avg_ms "
+            f"FROM tool_calls tc WHERE {scope_sql} GROUP BY d",
+            params,
+        ).fetchall():
+            key = str(r["d"] or "")
+            async_decisions[key] = int(r["n"] or 0)
+            async_avg_map[key] = (
+                None if r["avg_ms"] is None else float(r["avg_ms"])
+            )
+        pending = 0
+        if "l3_async_id" in tc_cols:
+            pending = int(con.execute(
+                f"SELECT COUNT(*) FROM tool_calls tc WHERE {scope_sql} "
+                "AND COALESCE(tc.l3_async_id, '') <> '' "
+                "AND COALESCE(tc.l3_async_decision, '') = ''",
+                params,
+            ).fetchone()[0] or 0)
+        enqueued = sum(n for k, n in async_decisions.items() if k) + pending
+        done = async_decisions.get("Allow", 0) + async_decisions.get("Deny", 0)
+        async_dur_sum = 0.0
+        async_dur_n = 0
+        for key, n in async_decisions.items():
+            avg_ms = async_avg_map.get(key)
+            if key and n and avg_ms is not None:
+                async_dur_sum += avg_ms * n
+                async_dur_n += n
+        avg_total = None
+        if "analysis_duration_ms" in tc_cols and "l3_async_duration_ms" in tc_cols:
+            row = con.execute(
+                f"SELECT AVG(tc.analysis_duration_ms + tc.l3_async_duration_ms) "
+                f"FROM tool_calls tc WHERE {scope_sql} "
+                "AND tc.l3_async_decision IN ('Allow', 'Deny') "
+                "AND tc.l3_async_duration_ms > 0 "
+                "AND tc.analysis_duration_ms IS NOT NULL",
+                params,
+            ).fetchone()
+            if row and row[0] is not None:
+                avg_total = round(float(row[0]), 1)
+        decisions_view = {k: n for k, n in async_decisions.items() if k}
+        if pending:
+            decisions_view["pending"] = pending
+        not_enqueued = async_decisions.get("", 0) - pending
+        if not_enqueued > 0:
+            decisions_view["not_enqueued"] = not_enqueued
+        l3_async = {
+            "available": True,
+            "decisions": dict(
+                sorted(decisions_view.items(), key=lambda kv: -kv[1])
+            ),
+            "enqueued": enqueued,
+            "pending": pending,
+            "done": done,
+            "errors": async_decisions.get("error", 0),
+            "avg_duration_ms": (
+                round(async_dur_sum / async_dur_n, 1) if async_dur_n else None
+            ),
+            "avg_total_duration_ms": avg_total,
+        }
+
     return {
         "time_range": {
             "since": since,
@@ -717,6 +787,7 @@ def build_summary(con: sqlite3.Connection, tc_cols: set[str],
             "no_layer": no_layer,
         },
         "l3": l3,
+        "l3_async": l3_async,
     }
 
 
@@ -797,6 +868,36 @@ def print_summary(summary: dict) -> None:
     else:
         print("  当前库没有 moss_response 字段，无法从静态记录判断")
 
+    async_data = summary.get("l3_async") or {}
+    print("\n[L3 异步审计]")
+    if not async_data.get("available"):
+        print("  当前库没有 l3_async_decision 字段（未开启异步审计或旧库）")
+    elif not async_data.get("enqueued"):
+        print("  已开启异步审计能力，但过滤范围内没有异步任务")
+    else:
+        decisions = async_data.get("decisions") or {}
+        parts = [
+            f"{k} {v:,}" for k, v in list(decisions.items())[:8]
+            if k != "not_enqueued"
+        ]
+        print(
+            f"  异步任务   : {int(async_data.get('enqueued', 0)):,} 条"
+            f"（已完成 {int(async_data.get('done', 0)):,}，"
+            f"待回填 {int(async_data.get('pending', 0)):,}）"
+        )
+        if parts:
+            print(f"  结局分布   : {' / '.join(parts)}")
+        print(
+            f"  异步耗时   : {_fmt_ms(async_data.get('avg_duration_ms'))} | "
+            f"含异步等效总耗时 {_fmt_ms(async_data.get('avg_total_duration_ms'))}"
+        )
+        if int(async_data.get("decisions", {}).get("Deny", 0) or 0) > 0:
+            print(
+                "  ⚠️ 异步 L3 判 Deny "
+                f"{int(async_data['decisions'].get('Deny', 0)):,} 条：仅审计、"
+                "未阻断实时请求，需人工复核；denials.jsonl 只导出实时 Deny。"
+            )
+
     export = summary.get("export") or {}
     if export.get("denials_capped"):
         print(
@@ -823,6 +924,16 @@ def build_select(tc_cols: set[str], sess_cols: set[str], agent_cols: set[str],
         tc("decision"), tc("risk_level"), tc("risk_type"), tc("violated_layers"),
         tc("reason"), tc("confidence", "0"), tc("analysis_duration_ms", "0"),
         tc("moss_response", "'{}'"), tc("storage_degraded", "0"), tc("called_at"),
+        # L3 异步审计结果（2026-12）：实时决策不受影响，这里只做证据留存。
+        # 老库没有这些列时回落为空，保证脚本仍可采集。
+        tc("l3_async_id"),
+        tc("l3_async_decision"),
+        tc("l3_async_outcome"),
+        tc("l3_async_reason"),
+        tc("l3_async_risk_level"),
+        tc("l3_async_risk_type"),
+        tc("l3_async_duration_ms", "0"),
+        tc("l3_async_completed_at"),
     ]
     if with_sessions:
         fields += [
@@ -881,6 +992,16 @@ def row_to_deny(row: sqlite3.Row, max_detail: int, *,
         "storage_degraded": int(row["storage_degraded"] or 0),
         "detail_truncated": truncated,
         "called_at": row["called_at"],
+        # L3 异步审计（仅审计、不改变上面的实时 decision）。pending 表示
+        # AgentGate 还没回填完成；analysis_duration_ms 只含实时 L1/L2(+同步 L3)。
+        "l3_async_id": row["l3_async_id"] or "",
+        "l3_async_decision": row["l3_async_decision"] or "",
+        "l3_async_outcome": row["l3_async_outcome"] or "",
+        "l3_async_reason": row["l3_async_reason"] or "",
+        "l3_async_risk_level": row["l3_async_risk_level"] or "",
+        "l3_async_risk_type": row["l3_async_risk_type"] or "",
+        "l3_async_duration_ms": row["l3_async_duration_ms"] or 0,
+        "l3_async_completed_at": row["l3_async_completed_at"] or "",
         "agent_type": row["agent_type"],
         "agent_version": row["agent_version"],
         "hostname": row["hostname"],
@@ -1070,7 +1191,8 @@ def write_start_here(path: Path) -> None:
 
 1. 读 `analyze_prompt.md`：里面有判定口径、输入字段、银行场景约束。
 2. 读 `manifest.json`：确认分析范围、是否截断/降级；`summary` 里有时间范围、
-   Allow/Deny 数量、Deny 分层、平均耗时和 L3 调用概况。
+   Allow/Deny 数量、Deny 分层、平均耗时、L3 调用概况和 L3 异步审计概况
+   （`summary.l3_async`，含异步判 Deny 但实时放行的条数）。
 3. 按 `session_id` 分批分析 `denials.jsonl`，每批不超过 200 条；每条带上同 session 的
    `context.jsonl` 和 `prompts.jsonl`。
 4. 按 `report_template.md` 生成 **`FP_REPORT.md`**（中文，按 layer/rule 分组，可直接据此改代码）。
@@ -1150,7 +1272,9 @@ def write_analyze_prompt(path: Path, versions: dict, has_prompts: bool) -> None:
 你拿到的是一个证据包，不是全量日志。请只根据包内数据判断每条 Deny 是否误报。
 
 ## 输入文件
-- `denials.jsonl`：每条一行，字段含 `tool_call_id / session_id / seq / action_detail / decision / risk_type / risk_level / violated_layers / reason_full / moss_response / source / policy / violated_policy / l3_outcome / evidence / rule_hint / user_prompt / storage_degraded / detail_truncated / context_window / context_limited / prompt_limited`
+- `denials.jsonl`：每条一行，字段含 `tool_call_id / session_id / seq / action_detail / decision / risk_type / risk_level / violated_layers / reason_full / moss_response / source / policy / violated_policy / l3_outcome / evidence / rule_hint / user_prompt / storage_degraded / detail_truncated / context_window / context_limited / prompt_limited / l3_async_id / l3_async_decision / l3_async_outcome / l3_async_reason / l3_async_risk_level / l3_async_risk_type / l3_async_duration_ms / l3_async_completed_at`
+  - `l3_async_*` 是异步 L3 的**审计结论**（`Allow`/`Deny`/`error`/空），不改变实时 `decision`；`l3_async_decision=Deny` 而 `decision=Allow` 表示“异步判高风险但实时已放行”，需单独复核。
+  - 异步判 Deny 但实时 Allow 的记录**不在 `denials.jsonl`**（该文件只收实时 Deny）；数量见 `manifest.summary.l3_async`，明细请查看板或另导。
 - `context.jsonl`：同一 session 中每条 Deny 之前的最多 N 条动作，按 `session_id, seq` 排序；用于还原 action_history
 - `prompts.jsonl`：同一 session 的多轮 user prompt（来自 sessionlog；没有时回退到 sessions.user_prompt）
 - `rules_snapshot/`：采集时的规则快照，bank 约束以 `rules_snapshot/scenarios/bank/rules.json` 为准
@@ -1413,6 +1537,14 @@ def main() -> int:
                             "storage_degraded": int(r.get("storage_degraded") or 0),
                             "detail_truncated": truncated,
                             "called_at": called,
+                            "l3_async_id": r.get("l3_async_id") or "",
+                            "l3_async_decision": r.get("l3_async_decision") or "",
+                            "l3_async_outcome": r.get("l3_async_outcome") or "",
+                            "l3_async_reason": r.get("l3_async_reason") or "",
+                            "l3_async_risk_level": r.get("l3_async_risk_level") or "",
+                            "l3_async_risk_type": r.get("l3_async_risk_type") or "",
+                            "l3_async_duration_ms": r.get("l3_async_duration_ms") or 0,
+                            "l3_async_completed_at": r.get("l3_async_completed_at") or "",
                             "agent_type": "", "agent_version": "", "hostname": "",
                             "user_prompt": "", "session_cwd": "", "os_type": "",
                             "session_created_at": "", "archive": True,

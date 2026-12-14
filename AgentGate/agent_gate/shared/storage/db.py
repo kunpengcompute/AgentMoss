@@ -52,6 +52,16 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     analysis_duration_ms REAL DEFAULT 0,
     moss_response   TEXT DEFAULT '{}',
     storage_degraded INTEGER DEFAULT 0,
+    l3_async_id     TEXT DEFAULT '',
+    l3_async_decision TEXT DEFAULT '',
+    l3_async_outcome TEXT DEFAULT '',
+    l3_async_reason TEXT DEFAULT '',
+    l3_async_risk_level TEXT DEFAULT '',
+    l3_async_risk_type TEXT DEFAULT '',
+    l3_async_completed_at TIMESTAMP,
+    l3_async_duration_ms REAL DEFAULT 0,
+    l3_async_attempts INTEGER DEFAULT 0,
+    l3_async_next_attempt_at TIMESTAMP,
     called_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(session_id, seq)
 );
@@ -121,6 +131,30 @@ class Database:
                 )
             except sqlite3.OperationalError:
                 pass  # 列已存在
+            # 迁移：老库补 L3 异步审计双结果字段（2026-12，默认关闭的功能）。
+            for _col, _ddl in (
+                ("l3_async_id", "TEXT DEFAULT ''"),
+                ("l3_async_decision", "TEXT DEFAULT ''"),
+                ("l3_async_outcome", "TEXT DEFAULT ''"),
+                ("l3_async_reason", "TEXT DEFAULT ''"),
+                ("l3_async_risk_level", "TEXT DEFAULT ''"),
+                ("l3_async_risk_type", "TEXT DEFAULT ''"),
+                ("l3_async_completed_at", "TIMESTAMP"),
+                ("l3_async_duration_ms", "REAL DEFAULT 0"),
+                ("l3_async_attempts", "INTEGER DEFAULT 0"),
+                ("l3_async_next_attempt_at", "TIMESTAMP"),
+            ):
+                try:
+                    conn.execute(
+                        f"ALTER TABLE tool_calls ADD COLUMN {_col} {_ddl}"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # 列已存在
+            # 索引必须在列补好之后建（老库 executescript 时还没有该列）。
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tool_calls_l3_async "
+                "ON tool_calls(l3_async_id)"
+            )
             conn.commit()
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:

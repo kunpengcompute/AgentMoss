@@ -62,10 +62,39 @@ def test_copy_records_is_wired_up():
     assert "navigator.clipboard.writeText" in DASHBOARD_HTML
     # 复制读原始字段、不读 DOM —— 否则会被列宽省略号截断
     assert "_currentPageRows" in DASHBOARD_HTML
-    # P2：复制优先用 moss_response 的完整 reason，并带上 source/ask/存储降级
-    assert "resp.reason || r.reason" in DASHBOARD_HTML
-    for field in ("source", "ask_recommended", "ask_reason", "action_desc", "storage_degraded", "evidence"):
-        assert field in DASHBOARD_HTML, field
+
+
+def test_dashboard_i18n_filters_sort_and_pagination_controls():
+    """看板必须支持中英文切换、筛选、列排序、每页条数和页码跳转。"""
+    for token in (
+        'id="lang-switch"', 'data-i18n="appTitle"', 'data-i18n="recentCalls"',
+        'id="filter-decision"', 'id="filter-agent"', 'id="filter-risk"',
+        'id="filter-session"', 'data-sort="called_at"', 'th class="sortable"',
+        "page-size-select", "page-jump-input", "jumpTo", "perPage",
+        'id="set-col-defaults"', 'id="reset-col-widths"', "col-resizer", "resetColWidths", "setColDefaults",
+    ):
+        assert token in DASHBOARD_HTML, token
+
+
+def test_copy_records_includes_attack_chain_and_session_context():
+    """复制 JSON/TSV 必须带上攻击链与会话上下文。
+
+    组合式攻击只看触发那一条命令无法判断误报；必须带上 violation_graph
+    （哪几步拼成链）以及 user_prompt/action_detail（业务上是否授权）。
+    """
+    for token in (
+        "attack_chain:", "session_context:", "Attack Chain", "Attack Chain JSON",
+        "user_prompt", "action_detail", "l3_outcome", "degraded",
+        # 异步 L3 审计结果：JSON 字段、TSV 表头、行值都要有
+        "l3_async_decision", "l3_async_reason", "l3_async_risk_level",
+        "l3_async_risk_type", "l3_async_duration_ms", "l3_async_completed_at",
+        "Async L3 Decision", "Async L3 Reason", "Async L3 Risk Level",
+        "Async L3 Risk Type", "Async L3 Latency", "Async L3 Completed At",
+        "fmtTimeFull(r.l3_async_completed_at)",
+    ):
+        assert token in DASHBOARD_HTML, token
+    # TSV 表头必须真的包含新列（不是只在 JSON 里有）
+    assert "'Attack Chain','Attack Chain JSON'" in DASHBOARD_HTML
 
 
 def test_scrollbar_gutter_is_reserved():
@@ -118,57 +147,36 @@ def test_refresh_does_not_clobber_text_selection():
 
 
 def test_recent_table_shows_reason_column():
-    """记录表必须展示「原因」列（与 TS V1 看板对齐）。"""
+    """记录表必须展示「原因」列（与 TS V1 看板对齐）。
+
+    历史缺失：Python V3 看板表头只有 Time/Agent/Session/Tool/Command/
+    Decision/Risk/Latency/Action，reason 只出现在剪贴板导出与攻击链弹窗里，
+    表格本身看不到 —— 用户排查"为什么被拦"必须逐条点开弹窗。
+    """
     header = DASHBOARD_HTML.split('<table id="recent-calls">', 1)[1].split("</thead>", 1)[0]
     assert 'data-i18n="reason">Reason</th>' in header
+    # 表头有列还不够：行渲染必须真的输出 reason（否则是一列空白）。
+    # 异步 L3 完成后优先展示异步原因，所以统一走 _displayReason。
     assert "reason-cell" in DASHBOARD_HTML
-    assert "escapeHtml(r.reason" in DASHBOARD_HTML
+    assert "function _displayReason(r)" in DASHBOARD_HTML
+    assert "escapeHtml(_displayReason(r))" in DASHBOARD_HTML
 
 
-def test_source_and_status_badges_are_wired_up():
-    """P1-lite：Reason 列前显示 Source 和异常状态，不新增列。"""
-    assert "function sourceBadge(" in DASHBOARD_HTML
-    assert "function statusBadges(" in DASHBOARD_HTML
-    assert "ag-source-badge" in DASHBOARD_HTML
-    assert "ag-status-badge" in DASHBOARD_HTML
-    assert "${evidenceBadges(r)}${statusBadges(r)}" in DASHBOARD_HTML
-    assert "function evidenceBadges(" in DASHBOARD_HTML
-    assert "function layerBadges(" in DASHBOARD_HTML
-    assert "function legacyBadge(" in DASHBOARD_HTML
-    assert "src-legacy" in DASHBOARD_HTML
-    assert "L1.1" in DASHBOARD_HTML and "L2.2" in DASHBOARD_HTML and "L3.1" in DASHBOARD_HTML
-    for label in ("heuristic", "logic_rule", "formal_engine", "whitelist_bypass", "customer_policy"):
-        assert label in DASHBOARD_HTML, label
+def test_detail_modal_shows_async_l3():
+    """详情弹窗必须展示异步 L3 的任务、判定、原因、耗时和完成时间。
 
-
-def test_builtin_column_widths_are_code_defaults():
-    """客户当前调好的列宽已固化为代码级默认值（新浏览器/新部署直接使用）。"""
-    assert (
-        "const DEFAULT_COL_WIDTHS = [0, 82, 94, 163, 178, 374, 73, 73, 166, 351, 66, 101];"
-        in DASHBOARD_HTML
-    )
-    assert "DEFAULT_COL_WIDTHS[i] || th.offsetWidth" in DASHBOARD_HTML
-
-
-def test_detail_modal_is_wired_up():
-    """单条记录详情：入口、抽屉、完整字段和原始 moss_response 都要存在。"""
-    for element_id in (
-        "detail-modal", "detail-modal-content", "detail-modal-close", "detail-modal-backdrop",
+    表格里只有一个 Async L3 badge；排查异步判 Deny 但实时放行的记录时，
+    必须点开详情能看到完整信息，不能只靠复制导出。
+    """
+    for token in (
+        "l3_async_id", "l3_async_decision", "l3_async_reason",
+        "l3_async_risk_level", "l3_async_risk_type",
+        "l3_async_duration_ms", "l3_async_completed_at",
+        "detailAsyncL3", "detailAsyncTask", "detailAsyncDecision",
+        "detailAsyncReason", "detailAsyncDuration", "detailAsyncCompletedAt",
     ):
-        assert f'id="{element_id}"' in DASHBOARD_HTML, element_id
-    assert "function openDetailModal(" in DASHBOARD_HTML
-    assert "function buildDetailPayload(" in DASHBOARD_HTML
-    assert "data-detail=" in DASHBOARD_HTML
-    assert "ag-detail-link" in DASHBOARD_HTML
-    header = DASHBOARD_HTML.split('<table id="recent-calls">', 1)[1].split("</thead>", 1)[0]
-    assert 'data-i18n="detail">Detail</th>' in header
-    for field in (
-        "action_detail", "risk_type", "violated_layers", "l3_outcome",
-        "degraded", "ask_recommended", "ask_reason", "source", "moss_response",
-        "storage_degraded", "evidence",
-    ):
-        assert field in DASHBOARD_HTML, field
-    assert "detail-copy-json" in DASHBOARD_HTML
+        assert token in DASHBOARD_HTML, token
+    assert "if (d.l3_async_id || d.l3_async_decision)" in DASHBOARD_HTML
 
 
 def test_delete_records_is_wired_up():

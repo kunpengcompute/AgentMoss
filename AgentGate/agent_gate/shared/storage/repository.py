@@ -181,8 +181,8 @@ class Repository:
                    (session_id, seq, tool_name, command, description, cwd,
                     action_type, action_detail, decision, risk_level, risk_type,
                     violated_layers, reason, confidence, analysis_duration_ms,
-                    moss_response, storage_degraded)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    moss_response, storage_degraded, l3_async_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     seq,
@@ -201,6 +201,7 @@ class Repository:
                     moss_result.get("analysis_duration_ms", 0),
                     json.dumps(moss_result, ensure_ascii=False),
                     int(degraded),
+                    str(moss_result.get("l3_async_id") or ""),
                 ),
             )
             conn.commit()
@@ -356,6 +357,74 @@ class Repository:
             (session_id,),
         )
         return [dict(row) for row in cursor.fetchall()]
+
+    # ---- L3 异步审计（AgentMoss 异步模式，默认关闭） ----
+
+    def pending_l3_async(self, limit: int = 20) -> list[dict]:
+        """待回填的异步 L3 任务（只查有 id 且尚未回填的记录）。
+
+        按 ``l3_async_next_attempt_at`` 轮转：刚轮询过的任务排到后面，避免
+        最旧的 20 条永久 404 时把新任务全部堵死（队头阻塞）。``attempts``
+        供调用方判断是否已超过最大重试次数。
+        """
+        cursor = self._db.execute(
+            "SELECT id, session_id, tool_name, l3_async_id, "
+            "COALESCE(l3_async_attempts, 0) AS l3_async_attempts "
+            "FROM tool_calls "
+            "WHERE l3_async_id != '' AND l3_async_decision = '' "
+            "AND (l3_async_next_attempt_at IS NULL "
+            "     OR l3_async_next_attempt_at <= CURRENT_TIMESTAMP) "
+            "ORDER BY COALESCE(l3_async_next_attempt_at, '') ASC, id ASC "
+            "LIMIT ?",
+            (limit,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+    def touch_l3_async_attempt(
+        self, tool_call_id: int, *, delay_seconds: float, failed: bool,
+    ) -> None:
+        """记录一次轮询：更新下次可轮询时间；硬失败时累计尝试次数。"""
+        if failed:
+            self._db.execute_write(
+                "UPDATE tool_calls SET "
+                "l3_async_attempts = COALESCE(l3_async_attempts, 0) + 1, "
+                "l3_async_next_attempt_at = datetime('now', ?) WHERE id=?",
+                (f"+{int(max(0, delay_seconds))} seconds", tool_call_id),
+            )
+        else:
+            self._db.execute_write(
+                "UPDATE tool_calls SET l3_async_next_attempt_at = "
+                "datetime('now', ?) WHERE id=?",
+                (f"+{int(max(0, delay_seconds))} seconds", tool_call_id),
+            )
+
+    def update_l3_async(
+        self,
+        tool_call_id: int,
+        decision: str,
+        reason: str,
+        risk_level: str,
+        risk_type: str,
+        duration_ms: float = 0.0,
+        completed_at: Optional[str] = None,
+        outcome: str = "",
+    ) -> None:
+        """回填异步 L3 结果；不改变实时 decision 字段。
+
+        ``completed_at`` 传 AgentMoss 的真实完成时间（UTC 文本）；不传才用
+        回填时刻兜底（旧行为，会把「回填延迟」算进完成时间）。
+        ``outcome`` 是 AgentMoss 的 ``l3_outcome``（ok/fail_open/...），
+        审计时区分「L3 认真判过」与「L3 挂了按 fail_open 放行」。
+        """
+        self._db.execute_write(
+            "UPDATE tool_calls SET l3_async_decision=?, l3_async_outcome=?, "
+            "l3_async_reason=?, "
+            "l3_async_risk_level=?, l3_async_risk_type=?, "
+            "l3_async_duration_ms=?, "
+            "l3_async_completed_at=COALESCE(?, CURRENT_TIMESTAMP) WHERE id=?",
+            (decision, outcome, reason, risk_level, risk_type, duration_ms,
+             completed_at, tool_call_id),
+        )
 
     def query_tool_calls(
         self,

@@ -94,7 +94,9 @@ async def test_gate_protocol_response_reaches_audit_safely(
     db = Database(str(tmp_path / "audit.db"))
     db.init_schema()
     repo = Repository(db)
-    moss = MossClient(base_url="http://moss.test", max_retries=0)
+    # busy_retries=0：本用例只守「Gate 协议响应安全写入审计」，busy 短重试
+    # 由 test_busy_retry.py 单独看护；否则 refreshed-busy 会多出 2 次重试。
+    moss = MossClient(base_url="http://moss.test", max_retries=0, busy_retries=0)
     await moss.close()
     moss._client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     app = FastAPI()
