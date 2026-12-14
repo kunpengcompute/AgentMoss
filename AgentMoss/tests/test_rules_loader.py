@@ -87,7 +87,8 @@ def test_l1_counts_stable():
     #   agent_moss、am-rules-dir、am-bk-root、agentmoss-merge；
     #   原有 policy_cache/rules/skills/agents/scenarios 改为 deny_both，
     #   防止 ls/find 元数据枚举绕过 deny_read）
-    assert len(l1["sensitive_path_access"]) == 124
+    # 125 = 124 + 1（系统 DNS 解析器配置 /etc/resolv.conf，仅禁止写入）
+    assert len(l1["sensitive_path_access"]) == 125
     # 注：以下为历史累计说明（84 的构成）——
     # +3: HarmonyOS 敏感路径（/data/app、/data/service/el1/public/param、/data/log）；+6: macOS；+20: Windows（SAM/SECURITY/SYSTEM/RegBack/LSA/NTDS/repair/GroupPolicy + 注册表 HKLM\SAM|SECURITY|SYSTEM + .ssh\id_rsa|id_ed25519|authorized_keys + .aws\credentials + .ssh/.aws 目录级 + ProgramData），原 windows.py 硬编码迁入并补 deny_mode
 

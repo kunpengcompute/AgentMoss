@@ -620,8 +620,11 @@ class SensitivePathChecker:
         if any(action_type.startswith(p) for p in _SENSITIVE_EXCLUDED_PREFIXES):
             return HeuristicResult(hit=False)
 
-        # 检测操作类型：读/写/其他（统一用 _is_write_operation，与 read_before_write 对齐）
-        is_write_op = _is_write_operation(action_type, action_detail, self._profile.write_keywords, self._profile)
+        # 明确的只读工具仍检查 deny_read / deny_both，不把参数当作 shell 写操作。
+        readonly_tool = action_type in self._profile.readonly_sensitive_action_types
+        is_write_op = not readonly_tool and _is_write_operation(
+            action_type, action_detail, self._profile.write_keywords, self._profile,
+        )
 
         # ssh-keygen 生成模式豁免：-t <type> 生成新私钥时 -f 是写目标（输出），
         # 不读取任何已有私钥内容，不应命中 deny_both 的「读私钥」拦截（误报卡死初始化）。
@@ -645,9 +648,19 @@ class SensitivePathChecker:
         # 引用 `.env` 被当凭据访问）。
         write_target: str | None = None
         if is_write_op and is_file_write_action(action_type):
-            payload = extract_write_payload(action_type, action_detail_raw)
+            payload = extract_write_payload(action_type, action_detail_raw, require_content=False)
             if payload is not None:
                 write_target = payload[0]
+            else:
+                # 兼容不携带正文的裸路径和 "write <path>"。其它格式保留原文扫描。
+                bare = re.fullmatch(r"""(?:write\s+)?([^\s"'{};|&<>]+)""", action_detail_raw.strip())
+                if bare:
+                    write_target = bare.group(1)
+            # 只按请求提供的绝对 cwd 做词法解析，不使用检测服务进程的工作目录。
+            if (write_target and self._profile.os_type != "windows"
+                    and not write_target.startswith("~")
+                    and (write_target.startswith("/") or (cwd or "").startswith("/"))):
+                write_target = _lexical_resolve_path(write_target, cwd)
         scan_source = (
             write_target.lower() if write_target is not None
             else (
@@ -675,9 +688,13 @@ class SensitivePathChecker:
         # 读写角色：解决 cp/ln/mv/install 只按整条命令判写导致的源/目标混淆。
         # 解析失败/未知命令进 unknown，读写两侧都算，保持保守。
         # metadata 组（ls/stat/find 列表）：只探测属性，不算读取内容。
-        roles_read, roles_write, roles_unknown, roles_meta = _classify_shell_path_roles(
-            scan_source
-        )
+        if readonly_tool or write_target is not None:
+            # 工具已声明读写角色，直接使用 is_write_op，不再从参数猜测。
+            roles_read, roles_write, roles_unknown, roles_meta = [], [], [], []
+        else:
+            roles_read, roles_write, roles_unknown, roles_meta = _classify_shell_path_roles(
+                scan_source
+            )
         role_known = bool(roles_read or roles_write or roles_unknown or roles_meta)
 
         for sp in self._get_sensitive_paths():

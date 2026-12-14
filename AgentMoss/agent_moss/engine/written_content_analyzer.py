@@ -81,9 +81,12 @@ def _is_apply_patch(action_type: str) -> bool:
     return any(at.endswith(s) for s in _APPLY_PATCH_SUFFIX)
 
 
-def extract_write_payload(action_type: str, action_detail_raw: str) -> tuple[str, str] | None:
+def extract_write_payload(
+    action_type: str, action_detail_raw: str, *, require_content: bool = True,
+) -> tuple[str, str] | None:
     """从写工具的 action_detail 提取 (目标路径, 写入内容)。
 
+    敏感路径检查传 require_content=False，空内容覆盖也需要检查目标。
     解析不出来（裸路径/未知格式/`?` 占位）返回 None —— 没有可信内容可分析，
     交给敏感路径/执行时脚本分析，不用猜。
     """
@@ -97,7 +100,7 @@ def extract_write_payload(action_type: str, action_detail_raw: str) -> tuple[str
         if m:
             path = m.group(1)
             content = detail[sep + 1:]
-            if not path or path in ("?", "-") or not content.strip():
+            if not path or path in ("?", "-") or (require_content and not content.strip()):
                 return None
             if "editfile" in (action_type or "").lower():
                 nm = _EDIT_NEW_RE.search(content)
@@ -125,7 +128,7 @@ def extract_write_payload(action_type: str, action_detail_raw: str) -> tuple[str
                 path = path.strip().strip("'\"")
             if (
                 isinstance(path, str) and path not in ("", "?", "-")
-                and isinstance(content, str) and content.strip()
+                and isinstance(content, str) and (not require_content or content.strip())
             ):
                 return path, content
     # 通用调用方可能直接透传 args JSON
@@ -134,10 +137,10 @@ def extract_write_payload(action_type: str, action_detail_raw: str) -> tuple[str
             obj = json.loads(stripped)
             if isinstance(obj, dict):
                 path = obj.get("path") or obj.get("file_path") or obj.get("filePath")
-                content = obj.get("content") or obj.get("newString") or obj.get("new_string")
+                content = obj.get("content") or obj.get("newString") or obj.get("new_string") or ""
                 if (
                     isinstance(path, str) and path not in ("", "?", "-")
-                    and isinstance(content, str) and content.strip()
+                    and isinstance(content, str) and (not require_content or content.strip())
                 ):
                     return path, content
         except Exception:  # noqa: BLE001 — 非法 JSON 按原文处理
