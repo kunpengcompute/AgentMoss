@@ -42,6 +42,32 @@ def _internal_error(exc: Exception) -> HTTPException:
 
 # ==================== Stateful incremental (L2.2 有状态) ====================
 
+def _stateful_finding_disabled_by_policy(finding: dict) -> bool:
+    """stateful 增量命中是否被客户场景 policy 的 disabled_formal_properties 放行。
+
+    analyze() 内部的形式化性质已按该列表过滤；stateful 在路由层合并，必须走同一
+    放行口径，否则客户明确禁用的属性（如 bank 的 sensitive-data-flow）仍会 Deny。
+    """
+    property_id = str(finding.get("property_id") or "")
+    if not property_id:
+        return False
+    try:
+        from ..infra.runtime_config import is_layer_enabled
+        if not is_layer_enabled("scenario_rules_enabled"):
+            return False
+        from ..scenarios import get_scenario_extensions_multi
+        spec = os.getenv("AGENT_MOSS_SCENARIO", "")
+        if not spec:
+            return False
+        ext = get_scenario_extensions_multi(spec)
+        policy = getattr(ext, "policy", None) if ext is not None else None
+        if policy is None:
+            return False
+        return property_id in set(getattr(policy, "disabled_formal_properties", []) or [])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _merge_stateful_denial(result: dict, finding: dict) -> tuple[dict, bool]:
     """归并已确认的增量风险，同时返回该风险是否成为主因。"""
     level = finding.get("risk_level", "high")
@@ -917,6 +943,12 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
                 logger.warning("stateful incremental 异常（降级，不阻断）: %s", e)
                 _stateful_degraded(result, _degraded, "内部异常")
 
+        if finding and _stateful_finding_disabled_by_policy(finding):
+            logger.info(
+                "stateful 命中被客户策略放行（disabled_formal_properties）: property=%s",
+                finding.get("property_id", "?"),
+            )
+            finding = None
         result = _public_formal_result(result, finding, instance_id, session_id, session_history)
         _degraded.extend(result.get("degraded") or [])
         duration_ms = (time.monotonic() - start) * 1000

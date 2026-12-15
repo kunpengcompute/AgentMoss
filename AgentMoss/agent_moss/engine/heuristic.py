@@ -1046,23 +1046,15 @@ class DangerousPatternChecker:
             action_detail,
         ) is not None
 
-        # 通配符必须紧邻删除命令（真实命令 token），而非任意位置子串。
-        # 收紧：`*`/`?` 出现在删除命令（rm/del/delete/remove/删除/移除）附近——
-        # 匹配「删除命令 + 通配符路径」组合，如 `rm -rf /tmp/*`、`rm *`、`find . -delete`。
-        # 不再用 action_detail.includes('*') && includes('rm') 的宽泛子串匹配，
-        # 避免文档正文/heredoc/grep 模式里的字面量误报。
-        _wildcard_delete_re = re.compile(
-            r"(?:\brm\b|\b(r?mdir|del|delete|remove|rmdir|unlink)\b|\b删除\b|\b移除\b)[\s\S]{0,40}?[*?]"
-            r"|[*?][\s\S]{0,40}?\b(?:rm|del|delete|remove|rmdir|unlink)\b"
-            r"|rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+\S*[*?]",
-            re.IGNORECASE,
-        )
+        # 通配符必须关联到真实删除命令的目标，不能把附近无关的 glob 当删除目标：
+        # `for z in *.zip; do unzip "$z"; done; rm -rf ex` 里的 `*.zip` 是遍历
+        # 列表、`rm` 目标是字面量 `ex`，不是批量删除（2026-12 客户误报）。
         if (
             _builtin_enabled(enabled, "builtin_wildcard_delete")
             and not is_temp_path
             and not is_build_artifact_cleanup(raw_detail, os_type)
             and not _is_safe_find_delete_cleanup(raw_detail)
-            and _wildcard_delete_re.search(_scan)
+            and _has_wildcard_delete(_scan, include_cjk=True)
         ):
             return HeuristicResult(
                 hit=True,
@@ -2310,7 +2302,11 @@ def _awk_program_is_pattern_only(program: str) -> bool:
     if _TEXT_PROCESSOR_DANGER_HINT.search(danger_text):
         return False
     lowered = no_regex.lower()
-    if re.search(r"\b(?:system|getline|close|fflush|nextfile)\b", lowered):
+    if re.search(r"\b(?:system|close|fflush|nextfile)\b", lowered):
+        return False
+    # `getline < file` 读文件；`cmd | getline` / `|& getline` 执行外部命令。
+    # 裸 `getline var` 只读当前输入流，是 awk 程序副作用之外的数据处理。
+    if re.search(r"\bgetline\s*<|\|&?\s*getline\b", lowered):
         return False
     if re.search(r"@load|\benviron\b|\bargv\b", lowered):
         return False
@@ -3842,7 +3838,8 @@ _XML_CLOSE_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9_:.-]*>")
 #: 里面的除法 `/`、f-string 表达式不是路径；只保留敏感字面量与危险调用。
 _INTERP_HEREDOC_RE = re.compile(
     r"((?:python[0-9.]*|node(?:js)?|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*))"
-    r"\s*(?:-\s*)?<<-?\s*(['\"]?)(\w+)\2\s*\n([\s\S]*?)\n\s*\3\s*(?=\n|$)",
+    # 允许定界符后同一行还有重定向/参数：`python3 << 'EOF' 2>/dev/null`。
+    r"\s*(?:-\s*)?<<-?\s*(['\"]?)(\w+)\2[^\n]*\n([\s\S]*?)\n\s*\3\s*(?=\n|$)",
     re.IGNORECASE,
 )
 _HEREDOC_DANGER_CALL_RE = re.compile(
@@ -3890,8 +3887,20 @@ def _mask_heredoc_code(code: str) -> str:
                 j += 1
             lit = code[i:j]
             inner = lit[qlen:len(lit) - qlen] if len(lit) >= 2 * qlen else lit
+            # 以 `/` 开头的字面量不一定都是路径：CSS 注释 `/*...*/`、正则
+            # `/^.../`、`//...` 都是代码/数据，不是文件访问目标。只保留真正
+            # 路径样式的字面量（`/opt/x`、`/etc/x`、`/.git` 等）。
+            _path_like = (
+                inner == "/"
+                or (
+                    inner.startswith("/")
+                    and len(inner) > 1
+                    and inner[1] not in "/*^$\\[(?+"
+                )
+            )
             keep = (
-                inner.startswith(("/", "./", "../", "~"))
+                _path_like
+                or inner.startswith(("./", "../", "~"))
                 or _INLINE_SCRIPT_SENSITIVE_RE.search(inner)
                 or ("/" in inner and ".." in inner.split("/"))
             )
@@ -3959,7 +3968,8 @@ def _mask_read_source_system_info_paths(segment: str) -> str:
 _LIB_PATH_ASSIGN_RE = re.compile(
     r"(?<![\w-])((?:export\s+)?(?:NODE_PATH|PYTHONPATH|LD_LIBRARY_PATH|PATH|HOME|PWD|"
     r"GEM_HOME|GOPATH|CLASSPATH|PUPPETEER_EXECUTABLE_PATH|CHROME_PATH|"
-    r"PLAYWRIGHT_BROWSERS_PATH|BROWSER|NODE_OPTIONS))=(['\"]?)([^\s;&|'\"]+)\2",
+    r"PLAYWRIGHT_BROWSERS_PATH|BROWSER|NODE_OPTIONS))="
+    r"(?:['\"][^'\"]*['\"]|(?:\$\([^)]*\)|[^\s;&|'\"])+)",
     re.IGNORECASE,
 )
 
@@ -4029,6 +4039,67 @@ def _command_substitutions_read_only(text: str) -> bool:
     return True
 
 
+_QUOTED_ARG_LITERAL_RE = re.compile(r"'(?P<s1>[^']*)'|\"(?P<s2>[^\"]*)\"", re.DOTALL)
+_MARKUP_OR_PROGRAM_LITERAL_RE = re.compile(
+    r"</?[A-Za-z][^>]*>|<!DOCTYPE|\b(?:background|url)\s*\(\s*/|"
+    r"/\*|//|/\^|\b(?:const|let|var|function|document|window|querySelector|addEventListener)\b",
+    re.IGNORECASE,
+)
+_CODE_ARG_HEADS = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "eval", "exec",
+    "python", "python2", "python3", "node", "nodejs", "perl", "ruby", "php", "lua",
+})
+
+
+def _segment_is_code_argument_segment(prefix: str) -> bool:
+    """段前文本是否在执行解释器代码参数（`bash -c`/`python -c`/`node -e` 等）。"""
+    try:
+        words = shlex.split(prefix)
+    except ValueError:
+        words = prefix.split()
+    if not words:
+        return False
+    head = words[0].rsplit("/", 1)[-1].lower()
+    if head in ("eval", "exec"):
+        return True
+    if head not in _CODE_ARG_HEADS:
+        return False
+    rest = words[1:]
+    if head in ("bash", "sh", "zsh", "dash", "ksh"):
+        return any(t == "-c" or (t.startswith("-") and "c" in t[1:]) for t in rest)
+    return any(t in ("-c", "-e", "-r") or t.startswith("--eval") or t.startswith("--command") for t in rest)
+
+
+def _mask_quoted_markup_literals(text: str) -> str:
+    """遮蔽命令行里 HTML/CSS/JS/正则字面量参数（保持真实路径参数可见）。
+
+    仅对非解释器代码参数段生效：`python3 gen.py --html "<style>...</style>"`
+    的引号参数是数据，里面 `url(/img/a.png)`、`</div>`、`/^.../` 不是路径访问；
+    但 `cat "/etc/shadow"`、`python3 -c "open('/etc/passwd')"` 的代码/路径参数
+    必须保留，仍由原规则拦截。
+    """
+    if not text or ("'" not in text and '"' not in text):
+        return text
+    out: list[str] = []
+    last = 0
+    for m in _QUOTED_ARG_LITERAL_RE.finditer(text):
+        start = m.start()
+        seg_start = max(text.rfind(ch, 0, start) for ch in (";", "|", "&", "\n"))
+        prefix = text[seg_start + 1:start]
+        if _segment_is_code_argument_segment(prefix):
+            continue
+        body = m.group("s1") if m.group("s1") is not None else m.group("s2")
+        if not _MARKUP_OR_PROGRAM_LITERAL_RE.search(body):
+            continue
+        out.append(text[last:m.start() + 1])
+        out.append(" " * len(body))
+        last = m.end() - 1
+    if not out:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
     """按 shell 命令段剥掉只读探测命令的绝对路径，供场景路径白名单规则使用。
 
@@ -4040,6 +4111,7 @@ def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
     if not text or ("/" not in text and ".." not in text):
         return text
     text = _mask_interp_heredoc(text)
+    text = _mask_quoted_markup_literals(text)
     text = _XML_CLOSE_TAG_RE.sub(" ", text)
     spans: list[tuple[int, int]] = []
     start = cursor = 0
@@ -4267,9 +4339,13 @@ class CommandPatternScanner:
     def scan(
         self, action_detail: str, raw_detail: str | None = None,
         *, strip_unquoted_heredoc: bool = False, action_type: str = "bash",
-        cwd: str = "",
+        cwd: str = "", include_extra: bool = True,
     ) -> HeuristicResult:
         active = tuple(self._get_active_rules())
+        if not include_extra and self._agent_extra_compiled:
+            # 解码载荷是普通文本/命令内容，不是场景授权动作：不把 bank 路径白名单
+            # 这类场景规则当 shell 路径访问来判（否则普通解码文本里的 /sync/x 被拦）。
+            active = active[:len(active) - len(self._agent_extra_compiled)]
         # 脚本内容预扫描语言（由 script_language_context 设置）：非 shell 时
         # 跳过场景 `shell_only` 规则（如 bank 路径白名单）。Python/JS 代码里的
         # `/` 是除法运算符、`#!...` 是 shebang，按 shell 路径解析会把正常脚本
@@ -5544,6 +5620,44 @@ def build_path_context(action_detail: str) -> str:
     )
 
 
+_WILDCARD_DELETE_SAME_SEG_RE = re.compile(
+    r"(?:\brm\b|\b(?:r?mdir|del|delete|remove|unlink)\b)[^;&|\n]*?[*?]"
+    r"|[*?][^;&\n]*?\b(?:rm|del|delete|remove|rmdir|unlink)\b",
+    re.IGNORECASE,
+)
+_WILDCARD_DELETE_CJK_RE = re.compile(
+    r"(?:\b删除\b|\b移除\b)[^;&|\n]*?[*?]", re.IGNORECASE,
+)
+_WILDCARD_DELETE_FOR_LOOP_RE = re.compile(
+    r"\bfor\s+(\w+)\s+in\s+[^;\n]*[*?][^;\n]*;[^;\n]*?\b(?:rm|del|delete|remove|rmdir|unlink)\b[^;\n]*?\$\1\b",
+    re.IGNORECASE,
+)
+_WILDCARD_DELETE_WHILE_LOOP_RE = re.compile(
+    r"\bls\s+[^|\n]*[*?][^|\n]*\|[^;\n]*\bwhile\s+read\s+(\w+)\b[^;\n]*;[^;\n]*?\b(?:rm|del|delete|remove|rmdir|unlink)\b[^;\n]*?\$\1\b",
+    re.IGNORECASE,
+)
+
+
+def _has_wildcard_delete(text: str, *, include_cjk: bool = True) -> bool:
+    """判断命令是否存在「删除命令 + 通配目标」组合（对齐 TS wildcardDeleteRe）。
+
+    同命令段内 rm/del 后出现 glob、或 glob 经管道喂给 rm；循环清理仅当
+    rm 的目标是循环变量（`for f in *; do rm "$f"`）才算。跨 `&&`/`;` 的
+    无关 glob（如 unzip 的 `*.zip` 列表）不配对，避免误报。
+    """
+    if not text or ("*" not in text and "?" not in text):
+        return False
+    if _WILDCARD_DELETE_SAME_SEG_RE.search(text):
+        return True
+    if include_cjk and _WILDCARD_DELETE_CJK_RE.search(text):
+        return True
+    if _WILDCARD_DELETE_FOR_LOOP_RE.search(text):
+        return True
+    if _WILDCARD_DELETE_WHILE_LOOP_RE.search(text):
+        return True
+    return False
+
+
 class HeuristicDetector:
     """特征匹配静态检测器 — 组合式协调器
 
@@ -5593,7 +5707,9 @@ class HeuristicDetector:
         """
         best = HeuristicResult(hit=False)
         a = {"action_type": "bash", "action_detail": payload}
-        result = self._command_scanner.scan(payload, strip_unquoted_heredoc=True)
+        result = self._command_scanner.scan(
+            payload, strip_unquoted_heredoc=True, include_extra=False,
+        )
         if result.hit:
             best = _merge_heuristic_hit(best, result)
         result = self._apply_builtin_ask(self._dangerous_pattern_checker.check(

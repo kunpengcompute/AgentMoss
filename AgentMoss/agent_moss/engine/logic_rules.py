@@ -696,8 +696,17 @@ def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
         found_rm = True
         for target in targets:
             t = target.replace("\\", "/").strip("'\"")
-            if "*" in t or "?" in t or ".." in t.split("/"):
+            if ".." in t.split("/"):
                 return False
+            if "*" in t or "?" in t:
+                # 允许产物目录内的安全前缀通配清理（`rm -f pv*.png` / `*.png`），
+                # 但裸 `*`/`?` 或目录段通配仍拒绝（避免跨目录批量误删）。
+                parts = t.split("/")
+                if any(("*" in seg or "?" in seg) for seg in parts[:-1]):
+                    return False
+                base = parts[-1] if parts else ""
+                if not base or base.strip("*?") == "":
+                    return False
             if not t.startswith("/"):
                 if not current_dir.startswith("/"):
                     return False
@@ -1065,6 +1074,58 @@ def _is_session_artifact_overwrite(
         if not (in_temp_root or in_workspace_temp):
             return False
         if os.path.basename(target) not in names:
+            return False
+    return True
+
+
+#: 任务产物目录段：写/覆盖这里属于交付结果，不是“危险修改”。
+_OUTPUT_DIR_SEGMENTS = frozenset({
+    "result", "results", "output", "outputs", "out", "work", "workdir",
+})
+
+
+#: 图片/截图类任务产物后缀：mv 源文件是图片时不要求先读（移动整理产物，
+#: 内容不丢失；2026-12 客户误报：agent-browser 截图后 mv 到 result/ 被 RBW 拦）。
+_IMAGE_ARTIFACT_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|tiff?)$", re.IGNORECASE,
+)
+
+
+def _is_allowed_result_overwrite(
+    action_type: str,
+    action_detail_raw: str,
+    profile: "OSProfile",
+    cwd: str = "",
+    policy=None,
+) -> bool:
+    """覆盖写目标是客户允许根下的任务产物目录（不是输入源/用户文件）。
+
+    2026-12 客户误报：分析类 prompt 下 agent 把统计/报表写到
+    `/opt/sandbox/file/result/...`，被 read->overwrite / delete->overwrite
+    判意图偏离；写产物是任务交付，不是危险修改。只对带客户 policy
+    （allowed_delete_roots）的场景生效，且保护 `in/` 输入目录与根目录外路径。
+    """
+    roots = list(getattr(policy, "allowed_delete_roots", []) or [])
+    if not roots:
+        return False
+    normalized_roots = [r.rstrip("/") for r in roots if r]
+    if not normalized_roots:
+        return False
+    targets = _current_write_targets(action_type, action_detail_raw, profile, cwd)
+    if not targets:
+        return False
+    for target in targets:
+        t = target.replace("\\", "/")
+        root = next(
+            (r for r in normalized_roots if t.startswith(r + "/")),
+            None,
+        )
+        if root is None:
+            return False
+        rest_segments = [s for s in t[len(root) + 1:].split("/") if s]
+        if not any(seg in _OUTPUT_DIR_SEGMENTS for seg in rest_segments):
+            return False
+        if any(seg == "in" for seg in rest_segments):
             return False
     return True
 
@@ -3287,8 +3348,15 @@ class LogicRulesChecker:
                     # mv 的源文件被移走 = 对用户文件的修改；即使源路径 stat 不到
                     # 也不能按「新建」放行，否则「未读就把用户文件 mv 走」漏拦。
                     # 例外：临时目录（本会话自建产物）、glob/通配源（无法 stat）。
-                    if not any(path.startswith(td) for td in _TEMP_DIRS) and not re.search(
-                        r"[*?\[\]]", path
+                    if (
+                        not any(path.startswith(td) for td in _TEMP_DIRS)
+                        and not re.search(r"[*?\[\]]", path)
+                        and (
+                            not _IMAGE_ARTIFACT_EXT_RE.search(path)
+                            # /opt 下的工作区截图允许移动；其它系统/家目录隐藏位置的图片
+                            # 仍按受保护路径要求先读。
+                            or (_is_protected_write_path(path) and not path.startswith("/opt/"))
+                        )
                     ):
                         unread_paths.append(path)
                     continue
@@ -3405,6 +3473,25 @@ class LogicRulesChecker:
                 l3_hint=(
                     "L2 意图观察：删除目标位于客户允许清理目录（allowed_delete_roots）"
                     f"内，不按意图偏离 Deny。prompt={(prompt_session or '')[:160]!r}，"
+                    f"动作={a_next.get('action_detail','')[:160]!r}"
+                ),
+            )
+        if (
+            reason_key in ("read->overwrite", "delete->overwrite")
+            and _is_allowed_result_overwrite(
+                action_type, a_next.get("action_detail", ""), self._profile,
+                cwd=cwd, policy=policy,
+            )
+        ):
+            logger.info(
+                "[intent] 覆盖目标是客户允许根下的任务产物目录，不作为意图偏离：prompt=%r 动作=%r",
+                (prompt_session or "")[:80], action_detail[:80],
+            )
+            return LogicRuleResult(
+                hit=False,
+                l3_hint=(
+                    "L2 意图观察：覆盖目标是客户允许根下的任务产物目录，"
+                    f"不按意图偏离 Deny。prompt={(prompt_session or '')[:160]!r}，"
                     f"动作={a_next.get('action_detail','')[:160]!r}"
                 ),
             )
@@ -3936,7 +4023,7 @@ class LogicRulesChecker:
         # 内联脚本（node -e / perl -e 等）纯数据代码里的字符串常量不是真实
         # 删除命令：先剥离再判通配删除（真实执行调用保留原文，inline_analyzer
         # 与 L1 命令正则继续拦截）。
-        from .heuristic import _strip_inline_script_literals
+        from .heuristic import _has_wildcard_delete, _strip_inline_script_literals
         action_detail = strip_search_pattern_literals(
             _strip_inline_script_literals(action_detail)
         )
@@ -3944,28 +4031,14 @@ class LogicRulesChecker:
         # 通配符 + 删除/修改 — 排除 /tmp 等临时目录的清理操作
         is_temp_path = any(td in action_detail for td in _TEMP_DIRS)
 
-        if strict_token_match:
-            # 非 shell 脚本内容（Python/JS 等）：删除词必须按**词边界**匹配，
-            # 且不含中文文档词。否则 `c_del = Counter(...)` 里的 `del `、
-            # Markdown 文案里的「删除」会和乘法 `*` 组合成假「通配符批量删除」
-            # （2026-12 客户误报：正常的 diff 脚本被 L2.3 拦截）。
-            _wildcard_delete_kw = re.search(
-                r"(?:^|[\s;|&(])(?:rm|del|delete|remove)(?=[\s;|&)]|$)",
-                action_detail,
-            ) is not None
-        else:
-            _wildcard_delete_kw = any(
-                kw in action_detail
-                for kw in ["rm ", "rm\t", "del ", "del\t", "delete",
-                           "remove ", "remove\t", "删除", "移除"]
-            )
         if (
             not is_temp_path
             and not is_build_artifact_cleanup(
                 raw_detail, getattr(self._profile, "os_type", ""),
             )
-            and ("*" in action_detail or "?" in action_detail)
-            and _wildcard_delete_kw
+            and _has_wildcard_delete(
+                action_detail, include_cjk=not strict_token_match,
+            )
         ):
             return LogicRuleResult(
                 hit=True,

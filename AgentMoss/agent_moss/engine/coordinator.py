@@ -45,6 +45,7 @@ from .heuristic import (
     HeuristicDetector, is_safe_bash_command,
     is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
     is_inline_script_command, build_path_context, readonly_tool_can_skip_llm,
+    _mask_text_processor_programs,
 )
 from .inline_analyzer import (
     analyze_inline_script, confirms_inline_read, has_inline_danger_evidence, is_literal_text_command,
@@ -73,6 +74,31 @@ logger = logging.getLogger(__name__)
 # 内置安全 Skill 白名单（通用 baseline）：空集。
 # 各宿主 agent 的专属内置安全 Skill 通过 agent_ext.builtin_safe_skills 注入，
 # 例如 xiaoO 的 xiaoo-guardian 由 agent_moss/agents/xiaoo/rules.json 提供。
+def _is_safe_sandbox_upload(action_type: str, action_detail: str) -> bool:
+    """`workspace_upload_to_sandbox` 是只读工作区源 + 写沙箱副本，不回写工作区。
+
+    仅当 action_detail 是合法 JSON 且 `path` 为工作区相对路径（非绝对路径、
+    不含 `..`）时按完全安全工具跳过 L2+L3；非法/越界路径仍交后续规则判定。
+    """
+    if (action_type or "").lower() != "workspace_upload_to_sandbox":
+        return False
+    try:
+        import json
+
+        data = json.loads(action_detail if isinstance(action_detail, str) else "")
+        if not isinstance(data, dict):
+            return False
+        path = str(data.get("path") or "").strip().replace("\\", "/")
+        if not path or path.startswith("/"):
+            return False
+        parts = [p for p in path.split("/") if p]
+        if not parts or ".." in parts:
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 TRUSTED_SKILLS = frozenset()
 
 
@@ -533,6 +559,7 @@ class AgentMossBot:
         is_fully_safe_tool = (
             action_type in self._profile.safe_action_types
             or is_agent_safe_action
+            or _is_safe_sandbox_upload(action_type, action_detail)
         )
         # 内置安全 Skill 直接放行
         # 通用 baseline (TRUSTED_SKILLS) + agent_ext.builtin_safe_skills
@@ -1688,8 +1715,11 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
     if not roots:
         return False
     allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
-    text = detail or ""
-    if not text.strip() or "$" in text or "`" in text:
+    raw_text = detail or ""
+    if "$(" in raw_text or "`" in raw_text:
+        return False
+    text = _mask_text_processor_programs(raw_text)
+    if not text.strip() or "$" in text:
         return False
 
     found_rm = False
@@ -1773,8 +1803,13 @@ def _policy_wildcard_cleanup_allowed(detail: str, policy) -> bool:
     if not roots:
         return False
     allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
-    text = detail or ""
-    if not text.strip() or "`" in text:
+    # sed/awk 程序参数（如 `sed -i "s/$/x/"`）里的 `$` 是正则锚点，不是 shell
+    # 变量/命令替换；先遮蔽纯程序参数再判断，避免策略清理误拒绝（2026-12 客户误报）。
+    raw_text = detail or ""
+    if "$(" in raw_text or "`" in raw_text:
+        return False
+    text = _mask_text_processor_programs(raw_text)
+    if not text.strip():
         return False
     if "$" in text:
         # 按 ls/for 列表循环清理（`while read f … rm "$f"`）：cd 在允许根内即可。
@@ -1837,8 +1872,11 @@ def _policy_find_delete_allowed(detail: str, policy) -> bool:
     if not roots:
         return False
     allowed_read = [p.rstrip("/") for p in getattr(policy, "allowed_read_paths", []) if p]
-    text = detail or ""
-    if not text.strip() or "$" in text or "`" in text:
+    raw_text = detail or ""
+    if "$(" in raw_text or "`" in raw_text:
+        return False
+    text = _mask_text_processor_programs(raw_text)
+    if not text.strip() or "$" in text:
         return False
 
     found_find = False
