@@ -1,7 +1,7 @@
 {
   "scenario": "boostkit",
   "baseline_repo": "AgentGate",
-  "baseline_commit": "f79606d",
-  "baseline_version": "0.9.31",
-  "synced_at": "2026-12-08T08:48:12.446944+00:00"
+  "baseline_commit": "3dbd6f7",
+  "baseline_version": "0.9.32",
+  "synced_at": "2026-12-14T13:42:42.977569+00:00"
 }

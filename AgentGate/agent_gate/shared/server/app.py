@@ -67,12 +67,58 @@ class _PooledLimiter:
                 self._counts[key] = cur - 1
 
 
-def _busy(detail: str, status: int = 503) -> JSONResponse:
+#: 拒绝日志限频：同一 (status, pool, key) 每 5 秒最多一条，附被抑制条数。
+_REJECT_LOG_INTERVAL = 5.0
+_REJECT_LOG_LAST: dict[str, float] = {}
+_REJECT_LOG_SUPPRESSED: dict[str, int] = {}
+_REJECT_LOG_LOCK = __import__("threading").Lock()
+
+
+def _log_reject(status: int, detail: str, *, key: str = "", pool: str = "", path: str = "") -> None:
+    """记录一次并发/限流拒绝（限频）。
+
+    不限频会被攻击者刷爆日志；完全不记又会让「服务看起来正常、实际一直在 503」
+    无法察觉。折中：同一主体/池每 5 秒一条，并带窗口内被抑制的条数。
+    key 是 ``agent:<名字>`` / ``tok:<哈希>`` / ``ip:<来源>``，不含凭证原文。
+    """
+    try:
+        import time
+
+        tag = f"{status}|{pool}|{key}"
+        now = time.monotonic()
+        with _REJECT_LOG_LOCK:
+            if now - _REJECT_LOG_LAST.get(tag, 0.0) < _REJECT_LOG_INTERVAL:
+                _REJECT_LOG_SUPPRESSED[tag] = _REJECT_LOG_SUPPRESSED.get(tag, 0) + 1
+                return
+            suppressed = _REJECT_LOG_SUPPRESSED.pop(tag, 0)
+            _REJECT_LOG_LAST[tag] = now
+            if len(_REJECT_LOG_LAST) > 4096:
+                cutoff = now - _REJECT_LOG_INTERVAL * 12
+                for k in [k for k, t in _REJECT_LOG_LAST.items() if t < cutoff]:
+                    _REJECT_LOG_LAST.pop(k, None)
+                    _REJECT_LOG_SUPPRESSED.pop(k, None)
+        logger.warning(
+            f"请求被拒: status={status} pool={pool or '-'} key={key or '-'} "
+            f"path={path or '-'} detail={detail} suppressed={suppressed}"
+        )
+    except Exception:  # noqa: BLE001 —— 日志失败绝不能影响拒绝响应
+        pass
+
+
+def _busy(
+    detail: str,
+    status: int = 503,
+    *,
+    key: str = "",
+    pool: str = "",
+    path: str = "",
+) -> JSONResponse:
     """并发超限响应。
 
     带 ``Connection: close``：让调用方处理完这次拒绝就断开，别把连接继续
     占在池子里 —— 这是应用层能对"连接被占满"做的最实际的一件事。
     """
+    _log_reject(status, detail, key=key, pool=pool, path=path)
     return JSONResponse(
         status_code=status,
         content={"detail": detail},
@@ -128,9 +174,25 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI):
         if app.state.hostname_cache.closed:
             app.state.hostname_cache = HostnamePublicIpCache()
+        # L3 异步审计回填（默认开启；AgentMoss 未开异步时队列为空、无网络请求）。
+        l3_async_task = None
+        if os.getenv("AGENT_GATE_L3_ASYNC_SYNC", "1") != "0":
+            from agent_gate.shared.l3_async_sync import (
+                run_forever as _run_l3_async_sync,
+            )
+
+            l3_async_task = asyncio.create_task(_run_l3_async_sync())
         try:
             yield
         finally:
+            if l3_async_task is not None:
+                l3_async_task.cancel()
+                try:
+                    await l3_async_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    pass
             app.state.hostname_cache.close()
             await shutdown_reviews()
 
@@ -230,6 +292,10 @@ def create_app() -> FastAPI:
         # 4) 限流（0 = 不限，默认）
         if _limiter.enabled and (path.startswith("/api/") or path.startswith("/dashboard/")):
             if not await _limiter.allow(_rate_key(request, principal)):
+                _log_reject(
+                    429, "请求过于频繁，请稍后重试",
+                    key=_rate_key(request, principal), pool="rate_limit", path=path,
+                )
                 return JSONResponse(
                     status_code=429,
                     content={"detail": "请求过于频繁，请稍后重试"},
@@ -251,13 +317,22 @@ def create_app() -> FastAPI:
             #     不是攻击，不能把正常业务全当成未认证。
             if not principal and sp.auth_enabled():
                 if not await _take("unauth:total", sp.unauth_inflight()):
-                    return _busy("未认证请求并发超限，请持凭证访问")
+                    return _busy(
+                        "未认证请求并发超限，请持凭证访问",
+                        key="unauth:total", pool="unauth", path=path,
+                    )
                 if not await _take(_unauth_ip_key(request), sp.unauth_per_ip()):
-                    return _busy("该来源的未认证请求并发超限")
+                    return _busy(
+                        "该来源的未认证请求并发超限",
+                        key=_unauth_ip_key(request), pool="unauth", path=path,
+                    )
             else:
                 _bound = sp.bound_agent_of(principal)
                 if _bound and not await _take(f"agent:{_bound}", sp.agent_inflight()):
-                    return _busy(f"agent '{_bound}' 的并发超限，请稍后重试", 429)
+                    return _busy(
+                        f"agent '{_bound}' 的并发超限，请稍后重试", 429,
+                        key=f"agent:{_bound}", pool="agent", path=path,
+                    )
 
             # 5.2 路径池：Dashboard 打满只占自己的 ops 池，不挤占 analyze 的 biz 池
             _pool = sp.pool_of(path)
@@ -266,12 +341,18 @@ def create_app() -> FastAPI:
                 qkey = _rate_key(request, principal)
                 q_n, abusive = sp.note_queue_reject(qkey)
                 if abusive and sp.queue_abuse_action() == "deny":
-                    return _busy("并发拒绝过于频繁，疑似恶意请求", 429)
+                    return _busy(
+                        "并发拒绝过于频繁，疑似恶意请求", 429,
+                        key=qkey, pool="abuse", path=path,
+                    )
                 if abusive:
                     logger.warning(
-                        "⚠️ 疑似恶意并发占用: key=%s 窗口内被拒 %s 次", qkey, q_n,
+                        f"⚠️ 疑似恶意并发占用: key={qkey} 窗口内被拒 {q_n} 次"
                     )
-                return _busy("服务繁忙（并发已满），请稍后重试")
+                return _busy(
+                    "服务繁忙（并发已满），请稍后重试",
+                    key=qkey, pool=_pool, path=path,
+                )
 
             return await call_next(request)
         finally:

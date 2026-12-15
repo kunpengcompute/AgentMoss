@@ -178,6 +178,11 @@ class AgentGateResponse(BaseModel):
     l3_outcome: str = Field(
         default="", description="L3 outcome passed through from AgentMoss"
     )
+    #: L3 异步模式（2026-12，默认关闭）：后台审计任务 ID。
+    #: 实时 decision 是 L1/L2 的结论；异步 L3 结果只审计、不阻断。
+    l3_async_id: str = Field(
+        default="", description="Async L3 task id (audit only)"
+    )
     #: Deny 但建议向用户确认（2026-11）。旧 agent 忽略此字段仍是 Deny；
     #: 新 agent 可据此把 DENY 升级为 ASK，避免超时/不可用造成硬阻断。
     ask_recommended: bool = Field(
@@ -216,6 +221,15 @@ class ToolCallRecord(BaseModel):
     analysis_duration_ms: float = 0.0
     moss_response: str = "{}"
     called_at: str = ""
+    #: L3 异步审计双结果（默认关闭；空 = 未开启/旧数据）。
+    l3_async_id: str = ""
+    l3_async_decision: str = ""
+    l3_async_outcome: str = ""
+    l3_async_reason: str = ""
+    l3_async_risk_level: str = ""
+    l3_async_risk_type: str = ""
+    l3_async_completed_at: Optional[str] = None
+    l3_async_duration_ms: float = 0.0
 
 
 class SessionTraceResponse(BaseModel):

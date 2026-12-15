@@ -17,15 +17,13 @@
 | ``AGENT_GATE_CORS_ORIGINS`` | 空 | 额外允许的跨源来源，逗号分隔 |
 | ``AGENT_GATE_MAX_BODY_BYTES`` | 16MB | 请求体上限 |
 | ``AGENT_GATE_MAX_INFLIGHT`` | 16 | 同时处理的最大请求数（**默认开启**）；0 = 不限（仅调试用） |
-| ``AGENT_GATE_MAX_QUEUE`` | 256 | 超出并发后允许排队的数量 |
-| ``AGENT_GATE_QUEUE_WAIT_SEC`` | 5 | 最多排队多少秒 |
 | ``AGENT_GATE_MAX_CONNECTIONS`` | 256 | 连接层并发上限（uvicorn ``limit_concurrency``，**只覆盖 HTTP**） |
 | ``AGENT_GATE_ENABLE_WS`` | ``0`` | 是否注册 ``/ws/events``（**默认不注册**：V1 看板走轮询，用不到 WS） |
 | ``AGENT_GATE_MAX_WS_CONNECTIONS`` | 64 | WebSocket 同时在线连接上限（开启 WS 时生效；WS 不受 uvicorn 限制） |
 | ``AGENT_GATE_KEEP_ALIVE_SEC`` | 5 | keep-alive 空闲上限 |
 | ``AGENT_GATE_RATE_LIMIT_QPS`` | 100 | 单主体每秒请求数（**默认开启**）；0 = 不限（仅调试用） |
-| ``AGENT_GATE_QUEUE_ABUSE_THRESHOLD`` | 10 | 窗口内排队被拒次数阈值（0 = 关闭） |
-| ``AGENT_GATE_QUEUE_ABUSE_WINDOW`` | 60 | 排队拒绝统计窗口（秒） |
+| ``AGENT_GATE_QUEUE_ABUSE_THRESHOLD`` | 10 | 窗口内并发被拒次数阈值（0 = 关闭；变量名沿用旧名） |
+| ``AGENT_GATE_QUEUE_ABUSE_WINDOW`` | 60 | 并发拒绝统计窗口（秒） |
 | ``AGENT_GATE_QUEUE_ABUSE_ACTION`` | ``log`` | ``log`` 只告警 / ``deny`` 返回 429 |
 | ``AGENT_GATE_SESSION_SWEEP_THRESHOLD`` | 50 | 窗口内单主体访问的不同 session 数阈值（0 = 关闭） |
 | ``AGENT_GATE_SESSION_SWEEP_WINDOW`` | 300 | 跨会话统计窗口（秒） |
@@ -726,14 +724,6 @@ def agent_inflight() -> int:
     return _env_int("AGENT_GATE_MAX_AGENT_INFLIGHT", 8)
 
 
-def max_queue() -> int:
-    return _env_int("AGENT_GATE_MAX_QUEUE", 256)
-
-
-def queue_wait_sec() -> float:
-    return _env_float("AGENT_GATE_QUEUE_WAIT_SEC", 5.0)
-
-
 def max_connections() -> int:
     return _env_int("AGENT_GATE_MAX_CONNECTIONS", 256)
 
@@ -793,7 +783,7 @@ def rate_limit_qps() -> int:
     return _env_int("AGENT_GATE_RATE_LIMIT_QPS", 100)
 
 
-# ==================== 窗口计数（恶意排队 / 跨会话扫描） ====================
+# ==================== 窗口计数（恶意并发占用 / 跨会话扫描） ====================
 
 _COUNTERS_LOCK = threading.Lock()
 _COUNTERS: dict[str, dict] = {}
@@ -833,7 +823,10 @@ def session_sweep_action() -> str:
 
 
 def note_queue_reject(key: str) -> tuple[int, bool]:
-    """记录一次"排队被拒"，返回 ``(窗口内次数, 是否疑似恶意排队)``。"""
+    """记录一次"并发拒绝"，返回 ``(窗口内次数, 是否疑似恶意并发占用)``。
+
+    环境变量名沿用 ``*_QUEUE_ABUSE_*``（存量部署兼容），语义是并发拒绝次数。
+    """
     threshold = _env_int("AGENT_GATE_QUEUE_ABUSE_THRESHOLD", 10)
     if threshold <= 0:
         return 0, False

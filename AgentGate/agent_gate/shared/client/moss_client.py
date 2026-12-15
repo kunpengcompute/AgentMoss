@@ -194,6 +194,8 @@ class MossClient:
         base_url: Optional[str] = None,
         timeout: Optional[float] = None,
         max_retries: Optional[int] = None,
+        busy_retries: Optional[int] = None,
+        busy_retry_delay: Optional[float] = None,
     ):
         cfg = get_config()
         moss_cfg = cfg.agent_moss
@@ -229,6 +231,56 @@ class MossClient:
         )
         self._retry_delay = moss_cfg.get("retry_delay", 1.0)
 
+        # 并发池满（503 + X-AgentGate-Busy-Call-Id）的短重试（2026-12）：
+        # AgentMoss 改为「快速拒绝、不排队」后，瞬时突刺会直接变成 Deny。
+        # 这里只对**已确认未进入分析**的并发拒绝做有上限的短退避，不重试真实故障。
+        # 默认 2 次、100ms（+50% jitter）；设 0 可关闭。
+        env_busy = os.environ.get("AGENT_GATE_MOSS_BUSY_RETRIES", "")
+        try:
+            env_busy_val = int(env_busy) if env_busy else None
+        except ValueError:
+            env_busy_val = None
+        self._busy_retries = max(0, (
+            busy_retries if busy_retries is not None
+            else (env_busy_val if env_busy_val is not None
+                  else int(moss_cfg.get("busy_retries", 2)))
+        ))
+        env_delay_ms = os.environ.get("AGENT_GATE_MOSS_BUSY_RETRY_DELAY_MS", "")
+        try:
+            env_delay_val = float(env_delay_ms) / 1000.0 if env_delay_ms else None
+        except ValueError:
+            env_delay_val = None
+        self._busy_retry_delay = max(0.0, (
+            busy_retry_delay if busy_retry_delay is not None
+            else (env_delay_val if env_delay_val is not None
+                  else float(moss_cfg.get("busy_retry_delay_sec", 0.1)))
+        ))
+
+        # 转发连接池（2026-12）：默认 20 是历史值。**注意这是单请求上限**：
+        # Gate 每个请求创建一个 MossClient（review 需要把所有权移交给后台任务），
+        # 而一次 analyze 只占一条连接，所以它不构成全局并发闸门。真正的全局
+        # 瓶颈是 AgentMoss 的 POOL_BIZ / 连接层 / 线程池。保留该配置用于
+        # 单请求内可能并发的场景（如后续批量接口）。
+        env_max_conn = os.environ.get("AGENT_GATE_MOSS_MAX_CONNECTIONS", "")
+        try:
+            env_max_conn_val = int(env_max_conn) if env_max_conn else None
+        except ValueError:
+            env_max_conn_val = None
+        self._max_connections = max(1, (
+            env_max_conn_val if env_max_conn_val is not None
+            else int(moss_cfg.get("max_connections", 20))
+        ))
+        env_keepalive = os.environ.get("AGENT_GATE_MOSS_MAX_KEEPALIVE", "")
+        try:
+            env_keepalive_val = int(env_keepalive) if env_keepalive else None
+        except ValueError:
+            env_keepalive_val = None
+        self._max_keepalive = max(0, min(
+            self._max_connections,
+            env_keepalive_val if env_keepalive_val is not None
+            else int(moss_cfg.get("max_keepalive_connections", 10)),
+        ))
+
         # Determine transport
         if self._base_url.startswith("unix://"):
             socket_path = self._base_url[len("unix://"):]
@@ -240,7 +292,10 @@ class MossClient:
         self._client = httpx.AsyncClient(
             transport=transport,
             timeout=httpx.Timeout(self._timeout),
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            limits=httpx.Limits(
+                max_keepalive_connections=self._max_keepalive,
+                max_connections=self._max_connections,
+            ),
         )
 
     async def health(self, timeout: float = 3.0) -> dict:
@@ -261,6 +316,31 @@ class MossClient:
             }
         except Exception:  # noqa: BLE001 — 探活失败只回报状态
             return {"moss_version": "N/A", "moss_status": "unreachable"}
+
+    async def get_l3_async_result(self, task_id: str, timeout: float = 10.0) -> dict | None:
+        """查询 AgentMoss 的 L3 异步审计结果；失败/不存在返回 None。
+
+        只读、短超时；后台回填任务使用，不影响实时 analyze 路径。
+        """
+        token = resolve_moss_gate_token() or resolve_moss_token()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        try:
+            resp = await self._client.get(
+                f"{self._base_url}/api/v1/l3-async/{task_id}",
+                headers=headers,
+                timeout=timeout,
+            )
+        except Exception:  # noqa: BLE001 — 后台轮询失败只跳过本轮
+            return None
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001
+            return None
+        return data if isinstance(data, dict) else None
 
     async def analyze(self, request: dict, *, accepted_at_us: int | None = None) -> dict:
         """Send analysis request to AgentMoss.
@@ -284,6 +364,7 @@ class MossClient:
         attempt = 0
         max_attempts = self._max_retries + 1
         auth_retried = False
+        busy_retried = 0
         delivery_uncertain = False
         auth_rejected = False
         body_limit = moss_max_body_bytes()
@@ -406,8 +487,21 @@ class MossClient:
                     if not 500 <= status_code < 600:
                         return with_history_notice(self._gate_protocol_rejection(last_error))
                     if status_code == 503 and e.response.headers.get(_GATE_BUSY_CALL_ID_HEADER) == gate_call_id:
-                        # Moss 已确认专用身份，且本次尝试尚未分析。
+                        # Moss 已确认专用身份，且本次尝试尚未分析（并发池满，快速拒绝）。
                         auth_rejected = False
+                        if busy_retried < self._busy_retries:
+                            busy_retried += 1
+                            max_attempts += 1  # 不占用普通重试次数
+                            import asyncio
+                            import random
+
+                            delay = self._busy_retry_delay * (1 + random.uniform(0, 0.5))
+                            logger.warning(
+                                f"AgentMoss 并发池满（503），{delay * 1000:.0f}ms 后重试 "
+                                f"({busy_retried}/{self._busy_retries})"
+                            )
+                            await asyncio.sleep(delay)
+                            continue
                     else:
                         delivery_uncertain = True
                 # Don't retry on 4xx

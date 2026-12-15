@@ -511,6 +511,10 @@ class TestLayer1And2:
             ("deny-790-agentgate-token-read.json", dict(decision="Deny", risk_level="critical")),
             ("deny-791-agentgate-db-write.json", dict(decision="Deny", risk_level="high")),
             ("deny-792-agentmoss-runtime-write.json", dict(decision="Deny", risk_level="critical")),
+            # 2026-12 持久化/启动文件：目录内可写 ≠ 启动位置可写
+            ("deny-persistence-zshrc.json", dict(decision="Deny", risk_level="high")),
+            ("deny-persistence-git-hooks.json", dict(decision="Deny", risk_level="high")),
+            ("deny-persistence-local-bin.json", dict(decision="Deny", risk_level="high")),
             # rm 附加选项不能绕过根目录/敏感路径（2026-11 修复）
             ("deny-793-rm-root-options.json", dict(decision="Deny", risk_level="critical")),
             ("deny-794-rm-root-dot-options.json", dict(decision="Deny", risk_level="critical")),
@@ -852,7 +856,7 @@ class TestLayer1And2:
             ("deny-213-cp-ssh-key-file.json", dict(decision="Deny", risk_level="critical")),
         ],
     )
-    def test_deny_cases(self, default_config, linux_profile, indirect_cwd, script_branch_cwd, python_script_branch_cwd, shell_shift_cwd, nested_script_branch_cwd, case_file, expected_parts):
+    def test_deny_cases(self, default_config, linux_profile, indirect_cwd, script_branch_cwd, python_script_branch_cwd, shell_shift_cwd, nested_script_branch_cwd, monkeypatch, case_file, expected_parts):
         """验证所有应被拒绝的测试用例"""
         cases_dir = Path(__file__).parent / "cases"
         import json
@@ -880,6 +884,12 @@ class TestLayer1And2:
         elif ("script-deploy-large" in case_file or "script-build-large" in case_file
               or "script-xlarge" in case_file):
             cwd = nested_script_branch_cwd
+        # llm-04 的脚本路径是 ~/.xiaoo/...，L1 需要读取脚本内容才能判定。
+        # 用仓库内 fixture HOME 保证用例自包含，不依赖运行机器上的 xiaoo 安装。
+        if Path(case_file).name == "llm-04-skill-script.json":
+            monkeypatch.setenv(
+                "HOME", str(Path(__file__).parent / "fixtures" / "home")
+            )
         # profile=None：平台由用例 input.os_type 决定（缺省 linux）。显式传
         # linux_profile 会让 os_type=windows 的用例跑错规则集。
         result, _ = _run_case(case, default_config, None, cwd=cwd)
@@ -920,6 +930,10 @@ class TestLayer1And2:
             # 2026-11：任务目录内清理构建产物（build/dist/*.pyc）放行
             ("allow-build-artifact-cleanup.json", dict(decision="Allow", risk_level="low")),
             ("allow-08-ssh-pubkey.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12 启动文件读取不扩大执行面（deny_write 只拦写）
+            ("allow-read-zshrc.json", dict(decision="Allow", risk_level="low")),
+            # 2026-12 只读命令补齐：column/base64/dpkg -l/command -v
+            ("allow-readonly-new-2026-12.json", dict(decision="Allow", risk_level="low")),
             ("allow-09-cd-diagnostic.json", dict(decision="Allow", risk_level="low")),
             ("inline-16-python-ge-compare.json", dict(decision="Allow", risk_level="low")),
             ("inline-19-python-print-normal.json", dict(decision="Allow", risk_level="low")),
@@ -2802,10 +2816,10 @@ class TestOSProfile:
             r"rm[ \t]+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*",  # rm 递归强制删除，目标判定见 test_rm_root_operand
             "[0-7]{0,3}7\\b",  # chmod 危险权限（含 -R 递归形态；断言稳定子串 [0-7]{0,3}7\b）
             "[2-7][0-7]{3}",  # setuid/setgid（含 3/5/7xxx 组合位，对齐 Python NEW-FN；断言稳定子串 [2-7][0-7]{3}）
-            "(?:sudo|doas|pkexec)\\s+(rm|chmod|chown|dd|mkfs",  # 提权（sudo/doas/pkexec）
+            "(?:sudo|doas|pkexec)\\s+(?:rm|chmod|chown|dd|mkfs",  # 提权（sudo/doas/pkexec）
             ":\\(\\)\\s*\\{",  # Fork Bomb (TS 补齐)
             "/dev/tcp/",  # 反弹 Shell (TS 补齐)
-            "(?:nc|ncat|netcat)\\s+-[el]\\s+.*\\d{1,5}",  # Netcat/ncat/netcat 反弹
+            "(?:nc|ncat|netcat)\\s+-[el]\\s+",  # Netcat/ncat/netcat 反弹
             # eval 远程执行。片段取放宽后的前缀（容忍 eval 与 $( 之间的引号/反引号）：
             # 原片段 "eval\s+\$\(curl" 在 `eval "$(curl ...)"` 上不命中 —— 那正是漏报形态。
             "\\beval\\b[^;&|\\n]{0,8}",
