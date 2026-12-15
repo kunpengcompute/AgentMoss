@@ -530,6 +530,7 @@ async def health(request: Request):
 async def analyze(req: AnalyzeRequest, request: Request, response: Response):
     try:
         from ..engine.analyzer import analyze as run_analysis
+        from ..infra.runtime_config import is_layer_enabled
         from ..profiles import get_profile
 
         gate_call_id = getattr(request.state, "gate_call_id", None)
@@ -707,12 +708,13 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
         # Without this, the health endpoint and new connections hang while
         # analysis is in progress (synchronous blocking call in async handler).
         loop = asyncio.get_event_loop()
-        llm_config = req.metadata.get("llm_config") if req.metadata else None
+        metadata = req.metadata or {}
+        llm_config = metadata.get("llm_config")
         # 严格模式：完全不接受 per-request LLM 配置（默认接受，保持原行为）
         if llm_config and not sp.per_request_llm_enabled():
             logger.info("已忽略请求携带的 metadata.llm_config（AGENT_MOSS_ALLOW_PER_REQUEST_LLM=0）")
             llm_config = None
-        llm_log_path = req.metadata.get("llm_log_path") if req.metadata else None
+        llm_log_path = metadata.get("llm_log_path")
         diagnostics = None
         if (
             getattr(request.app.state, "script_diagnostics_enabled", False)
@@ -755,7 +757,12 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
                     queued_ms,
                 )
             try:
-                return run_analysis(**_kwargs)
+                # Gate 默认请求增量分析，仍须服从服务端 L2 开关。配置可能读盘，在线程池内检查。
+                stateful_enabled = (
+                    str(metadata.get("stateful_incremental", "")).lower() in ("1", "true", "yes", "on")
+                    and is_layer_enabled("L2_logic_rules")
+                )
+                return run_analysis(**_kwargs), stateful_enabled
             finally:
                 # 记录"纯计算耗时"（不含排队），与总耗时对比
                 try:
@@ -769,7 +776,7 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
 
         queued_ms = 0.0
         analysis_submitted = time.monotonic()
-        result = await loop.run_in_executor(
+        result, stateful_enabled = await loop.run_in_executor(
             None,
             lambda: _run_analysis_with_req_id(
                 session_id=session_id,
@@ -800,12 +807,9 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             if circuit_reason.startswith("LLM 分析失败"):
                 circuit_reason = circuit_reason.partition(": ")[2] or circuit_reason
         # ========== L2.2 stateful incremental（有状态实时判定，可选启用） ==========
-        # 调用方在 metadata.stateful_incremental=true 时启用：把当前动作推入该 agent
-        # 的持久化时间线，若当前动作补全某组合链（跨 session/长时距前序已就位）→ Deny。
-        # 不启用则行为与现状一致（零回归）。有状态违例参与最终风险比较。
-        metadata = req.metadata or {}
+        # 当前动作补全持久化时间线中的组合链时，有状态违例参与最终风险比较。
         finding = None
-        if str(metadata.get("stateful_incremental", "") or "").lower() in ("1", "true", "yes", "on"):
+        if stateful_enabled:
             from ..engine.formal_engine.stateful import StatefulAnalysisUnavailable, UnconfirmedGateRetry
 
             state_action = a_next
