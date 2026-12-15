@@ -28,6 +28,7 @@ from ..infra.rules_mode import is_builtin_only, is_hot_reload_enabled
 from ..infra.paths import asset_dir, resolve_runtime_product_path
 from ..rules_loader import load_heuristic_rules
 from .types import HeuristicResult
+from .file_tool_paths import file_transfer
 
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
@@ -486,6 +487,27 @@ def _role_token_under_path(token: str, path: str) -> bool:
     return re.search(pat, t) is not None
 
 
+def _resolve_tool_path(path: str, cwd: str, os_type: str) -> str:
+    """仅使用调用方的 cwd，保留原始大小写供工作区边界判断。"""
+    if os_type == "windows" or path.startswith("~"):
+        return path
+    if path.startswith("/") or (cwd or "").startswith("/"):
+        return _lexical_resolve_path(path, cwd)
+    return path
+
+
+def readonly_tool_can_skip_llm(action: dict[str, str], profile: "OSProfile") -> bool:
+    kind = action.get("action_type", "").lower()
+    if kind not in profile.readonly_sensitive_action_types or file_transfer(action):
+        return False
+    detail = action.get("action_detail", "").lower()
+    if _is_write_operation(kind, detail, profile.write_keywords, profile):
+        return False
+    # touch 等命令可由操作数角色识别，即使没有命中写关键词。
+    _, writes, _, _ = _classify_shell_path_roles(detail)
+    return not writes
+
+
 class SensitivePathChecker:
     """子检测器：敏感路径访问检测（从 L2 搬入）
 
@@ -620,9 +642,9 @@ class SensitivePathChecker:
         if any(action_type.startswith(p) for p in _SENSITIVE_EXCLUDED_PREFIXES):
             return HeuristicResult(hit=False)
 
-        # 明确的只读工具仍检查 deny_read / deny_both，不把参数当作 shell 写操作。
-        readonly_tool = action_type in self._profile.readonly_sensitive_action_types
-        is_write_op = not readonly_tool and _is_write_operation(
+        # 网关按名称推断的 read 也可能有写目标（例如下载到本地）。
+        transfer = file_transfer(a_next)
+        is_write_op = bool(transfer) or _is_write_operation(
             action_type, action_detail, self._profile.write_keywords, self._profile,
         )
 
@@ -647,7 +669,8 @@ class SensitivePathChecker:
         # 目标路径本身敏感时仍按原规则拦（2026-12 客户误报：审计 CSV 正文
         # 引用 `.env` 被当凭据访问）。
         write_target: str | None = None
-        if is_write_op and is_file_write_action(action_type):
+        multi_file_tool = (a_next.get("tool_name") or action_type).lower() in {"copy_file", "move_file"}
+        if not transfer and not multi_file_tool and is_write_op and is_file_write_action(action_type):
             payload = extract_write_payload(action_type, action_detail_raw, require_content=False)
             if payload is not None:
                 write_target = payload[0]
@@ -656,18 +679,15 @@ class SensitivePathChecker:
                 bare = re.fullmatch(r"""(?:write\s+)?([^\s"'{};|&<>]+)""", action_detail_raw.strip())
                 if bare:
                     write_target = bare.group(1)
-            # 只按请求提供的绝对 cwd 做词法解析，不使用检测服务进程的工作目录。
-            if (write_target and self._profile.os_type != "windows"
-                    and not write_target.startswith("~")
-                    and (write_target.startswith("/") or (cwd or "").startswith("/"))):
-                write_target = _lexical_resolve_path(write_target, cwd)
-        scan_source = (
-            write_target.lower() if write_target is not None
-            else (
-                strip_shell_heredocs_only(action_detail) if strip_heredocs
-                else action_detail
-            )
-        )
+        if transfer:
+            sources = [_resolve_tool_path(p, cwd, self._profile.os_type) for p in transfer.sources]
+            destinations = [_resolve_tool_path(p, cwd, self._profile.os_type) for p in transfer.destinations]
+            scan_raw = "\n".join(sources + destinations)
+        elif write_target is not None:
+            scan_raw = _resolve_tool_path(write_target, cwd, self._profile.os_type)
+        else:
+            scan_raw = strip_shell_heredocs_only(action_detail_raw) if strip_heredocs else action_detail_raw
+        scan_source = scan_raw.lower()
         # 注释（`# write /etc/hosts`）是数据，不是访问动作；shell/heredoc 正文先剥注释。
         if (action_type or "").lower() in (
             "bash", "executebash", "terminal-executebash", "shell", "sh", "run", "exec", "command",
@@ -702,13 +722,23 @@ class SensitivePathChecker:
         # 读写角色：解决 cp/ln/mv/install 只按整条命令判写导致的源/目标混淆。
         # 解析失败/未知命令进 unknown，读写两侧都算，保持保守。
         # metadata 组（ls/stat/find 列表）：只探测属性，不算读取内容。
-        if readonly_tool or write_target is not None:
-            # 工具已声明读写角色，直接使用 is_write_op，不再从参数猜测。
+        if transfer:
+            roles_read = [p.lower() for p in sources]
+            roles_write = [p.lower() for p in destinations]
+            if transfer.removes_source:
+                roles_write.extend(roles_read)
+            roles_unknown, roles_meta = [], []
+        elif write_target is not None:
             roles_read, roles_write, roles_unknown, roles_meta = [], [], [], []
         else:
             roles_read, roles_write, roles_unknown, roles_meta = _classify_shell_path_roles(
                 scan_source
             )
+            # read /path 和 filemgr-readFile 的 JSON 参数不属于未知 shell 写目标。
+            # 明确写角色优先，不能让推断的工具类型覆盖实际写入行为。
+            if (action_type in self._profile.readonly_sensitive_action_types
+                    and not is_write_op and not roles_write):
+                roles_read, roles_unknown, roles_meta = [], [], []
         role_known = bool(roles_read or roles_write or roles_unknown or roles_meta)
 
         for sp in self._get_sensitive_paths():
@@ -723,7 +753,7 @@ class SensitivePathChecker:
             # 写/删输入样例仍按敏感路径拦（2026-12 客户误报）。
             if path == ".env":
                 if _env_file_workspace_local(
-                    scan_source, cwd, getattr(self._profile, "os_type", ""),
+                    scan_raw, cwd, getattr(self._profile, "os_type", ""),
                 ) or (not is_write_op and _env_file_input_sample(scan_source)):
                     continue
             # 确定拦截模式：优先 deny_mode，向后兼容 credential / read_only

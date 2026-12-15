@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 from ..rules_loader import (
     load_heuristic_rules, load_inline, load_l2, load_logic_rules, load_platform_traits,
 )
+from .file_tool_paths import file_transfer, split_path_body
 from .types import LogicRuleResult
 
 # ── 间接文件访问检测的词表：单一事实源 rules/logic_rules.json ────────────────
@@ -961,22 +962,14 @@ def _intent_categories(text: str) -> set[str]:
 def _declared_write_paths(action_detail_raw: str, profile: "OSProfile") -> list[str]:
     """单文件写工具：只返回工具声明的那一个写目标路径。
 
-    优先级：deepagents/clawpartner 的「首行路径 + JSON 参数」格式 >
+    优先级：QwenPaw / Deep Agents 的「首行路径 + 正文」格式 >
     OpenDesk 文本格式（`写入文件: <path>`）> JSON 参数键
     （file_path/filePath/path）> 第一个可提取路径（裸路径 / `write /path`）。
     content 正文里出现的其他路径一律不返回。
     """
-    # ClawPartner/deepagents 插件：`'/path/文件'`（shlex.quote，中文路径带引号）
-    # 换行后跟 {"content": ...} / {"old_string": ...}。正文里的 /etc/crontab
-    # 等路径不是写目标，必须先取首行声明路径，否则 RBW 会拿正文路径当目标
-    # （2026-12 实测：edit 自己写的文件被 RBW 判未读）。
-    m = re.match(
-        r"^\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([^\s\n]+))\s*\n\s*\{",
-        action_detail_raw,
-    )
-    if m:
-        declared = next(g for g in m.groups() if g)
-        return [declared]
+    declared = split_path_body(action_detail_raw)
+    if declared:
+        return [declared[0]]
     m = _DECLARED_WRITE_PATH_RE.search(action_detail_raw)
     if m:
         return [m.group(1)]
@@ -2699,6 +2692,7 @@ class LogicRulesChecker:
         if any(action_type.startswith(p) for p in _NON_WRITE_TOOL_PREFIXES):
             return LogicRuleResult(hit=False)
 
+        transfer = file_transfer(a_next)
         # 排除非写入类工具（filemgr 只读三件套 + 通用只读名）。
         # 只查 action_type（工具名），不查 action_detail 子串——否则复合命令里出现
         # "cat"/"head"/"tail" 等读命令词，整条命令被误当非写豁免（如 `echo x > /tmp/f; cat /tmp/g`
@@ -2711,7 +2705,7 @@ class LogicRulesChecker:
             # 通用只读工具名
             "read", "read_file", "file_read", "head", "tail", "cat",
         }
-        if any(t in action_type for t in non_write_tools):
+        if not transfer and any(t in action_type for t in non_write_tools):
             return LogicRuleResult(hit=False)
 
         # 豁免：系统伪文件系统写入。「读前写后」针对普通文件内容，sysfs/procfs/devfs/tracefs
@@ -2738,7 +2732,7 @@ class LogicRulesChecker:
             if not is_write:
                 is_write = _is_write_operation(action_type, action_detail, self._profile.write_keywords, self._profile)
         else:
-            is_write = any(kw in action_type for kw in write_keywords)
+            is_write = bool(transfer) or any(kw in action_type for kw in write_keywords)
 
         # tar 创建归档是写操作（写 -f 指定的归档文件），但 tar 不在通用写命令集里。
         # 只认 create 模式；解压/列表（-x/-t）是读。写目标由下方 per-segment 的
@@ -2866,13 +2860,13 @@ class LogicRulesChecker:
             single_file_tools = single_file_tools | frozenset(
                 self._agent_ext.extra_single_file_write_tools
             )
-        single_file_tool = action_type in single_file_tools
+        single_file_tool = not transfer and action_type in single_file_tools
         if single_file_tool and _MISSING_WRITE_PATH_RE.search(action_detail_raw):
             # 调用方没给出写目标（OpenDesk 旧版 hook 取错参数名后 command 退化成
             # `写入文件: ? — <content>`）：信息不足，不做本规则判定，绝不用 content
             # 里的路径凑数。修复接入后此形态消失，保留兜底防其它调用方同类错误。
             return LogicRuleResult(hit=False)
-        for seg in (_split_shell_segments(action_detail_raw) if not single_file_tool else []):
+        for seg in ([] if single_file_tool or transfer else _split_shell_segments(action_detail_raw)):
             seg = seg.strip()
             if not seg:
                 continue
@@ -2973,7 +2967,11 @@ class LogicRulesChecker:
             else:
                 # 其他段（含重定向写 echo > file、tee、truncate 等）：该段所有路径为写目标
                 target_paths.extend(seg_paths)
-        if single_file_tool:
+        if transfer:
+            target_paths = list(transfer.destinations)
+            if transfer.removes_source:
+                move_source_paths = list(transfer.sources)
+        elif single_file_tool:
             # 单文件写工具只取工具声明的路径（文本格式 > JSON 参数键 > 裸路径首个）。
             target_paths = _declared_write_paths(action_detail_raw, self._profile)
         # 去重，并剔除伪文件系统路径（写 sysfs/procfs/devfs 是控制面动作，见豁免 2）。

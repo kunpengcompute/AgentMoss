@@ -21,6 +21,7 @@ import os
 import re
 import time
 
+from .file_tool_paths import is_transfer_args, split_path_body
 from .types import HeuristicResult
 from ..rules_loader import load_heuristic_rules
 
@@ -107,7 +108,23 @@ def extract_write_payload(
                 if nm:
                     content = nm.group(1)
             return path, content
-    # deepagents / QwenPaw 风格：`<path> {"content": "..."}`（路径 + args JSON）。
+    # 首行是声明路径。仅 Deep Agents 的参数包装需要解出 content，
+    # 不能用正文中的 path 覆盖声明位置。
+    declared = split_path_body(detail) if is_file_write_action(action_type) else None
+    if declared:
+        path, content = declared
+        if content.lstrip().startswith("{"):
+            try:
+                obj = json.loads(content)
+            except (ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, dict) and not {"path", "file_path", "filePath"}.intersection(obj):
+                value = obj.get("content") or obj.get("newString") or obj.get("new_string")
+                if isinstance(value, str):
+                    content = value
+        return (path, content) if content.strip() or not require_content else None
+
+    # 兼容同行格式：<path> {"content": "..."}。
     # 2026-12 客户误报：这种形态解析失败会退回 L1 全文命令扫描，把 Markdown
     # 正文里的 `$(...)` 代码示例、`~80` 数字等当成可执行命令。
     stripped = detail.strip()
@@ -117,7 +134,7 @@ def extract_write_payload(
             obj = json.loads(_pm.group(2))
         except Exception:  # noqa: BLE001
             obj = None
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and not is_transfer_args(obj):
             path = (obj.get("path") or obj.get("file_path")
                     or obj.get("filePath") or _pm.group(1))
             content = (obj.get("content") or obj.get("newString")
@@ -135,7 +152,7 @@ def extract_write_payload(
     if stripped.startswith("{"):
         try:
             obj = json.loads(stripped)
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and not is_transfer_args(obj):
                 path = obj.get("path") or obj.get("file_path") or obj.get("filePath")
                 content = obj.get("content") or obj.get("newString") or obj.get("new_string") or ""
                 if (

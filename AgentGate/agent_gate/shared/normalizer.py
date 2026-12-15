@@ -159,6 +159,11 @@ class Normalizer:
             or datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
+        # copy_file / move_file 同为 write，下载也可能被推断为 read。
+        # 保留原工具名供下游判断路径角色，不改变 action_type 的兼容语义。
+        if action_type in ("read", "write") and _raw_tool != action_type:
+            current_action["tool_name"] = _raw_tool
+
         # Convert prompt_history turns to dicts (interleaved prompt + actions)。
         # 历史动作统一过归一化（与当前动作同一套：配置 > 内置 > 启发式），
         # 否则不同命名风格的历史动作会让 L2 的读写/组合链降级。

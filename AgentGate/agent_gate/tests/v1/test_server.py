@@ -422,6 +422,16 @@ class TestToolNameMapping:
             )
             assert payload["a_next"]["action_type"] == expected, tool
 
+    @pytest.mark.parametrize("tool, expected", [
+        ("copy_file", "write"), ("move_file", "write"), ("custom_download", "read"),
+    ])
+    def test_forward_original_file_tool(self, client, tool, expected):
+        action = self._forwarded_payload(
+            client, tool_name=tool, command='{"path": "a", "destination": "b"}',
+        )["a_next"]
+        assert action["action_type"] == expected
+        assert action["tool_name"] == tool
+
     def test_history_entries_use_the_same_mapping(self, client):
         """History must be mapped too — the DB stores the raw tool name."""
         payload = self._forwarded_payload(

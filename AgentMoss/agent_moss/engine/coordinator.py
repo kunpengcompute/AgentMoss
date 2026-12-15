@@ -44,7 +44,7 @@ from ..profiles import get_profile
 from .heuristic import (
     HeuristicDetector, is_safe_bash_command,
     is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
-    is_inline_script_command, build_path_context,
+    is_inline_script_command, build_path_context, readonly_tool_can_skip_llm,
 )
 from .inline_analyzer import (
     analyze_inline_script, confirms_inline_read, has_inline_danger_evidence, is_literal_text_command,
@@ -589,7 +589,7 @@ class AgentMossBot:
 
         # --- 轻量放行：跳过 L3，保留 L2 ---
         skip_llm = False
-        if action_type in self._profile.readonly_sensitive_action_types and no_high_risk:
+        if no_high_risk and readonly_tool_can_skip_llm(a_next, self._profile):
             skip_llm = True
         elif (
             action_type in ("bash", "executebash", "terminal-executebash")
