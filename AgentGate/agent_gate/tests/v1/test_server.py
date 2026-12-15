@@ -424,6 +424,7 @@ class TestToolNameMapping:
 
     @pytest.mark.parametrize("tool, expected", [
         ("copy_file", "write"), ("move_file", "write"), ("custom_download", "read"),
+        ("copyFile", "write"), ("moveFile", "write"),
     ])
     def test_forward_original_file_tool(self, client, tool, expected):
         action = self._forwarded_payload(
@@ -431,6 +432,22 @@ class TestToolNameMapping:
         )["a_next"]
         assert action["action_type"] == expected
         assert action["tool_name"] == tool
+
+    def test_history_keeps_write_identity_and_truncation(self, client):
+        payload = self._forwarded_payload(
+            client, tool_name="bash", command="python3 /tmp/test.py",
+            action_history=[
+                {"action_type": "write_file", "action_detail": "/tmp/test.py\nprint(1)",
+                 "action_detail_truncated": False},
+                {"action_type": "copyFile", "action_detail": "/tmp/test.py\n/tmp/bak"},
+                {"action_type": "write_file", "action_detail": "/tmp/test.py\nprint(",
+                 "action_detail_truncated": True},
+            ],
+        )
+        history = payload["action_history"]
+        assert [h["action_type"] for h in history] == ["write"] * 3
+        assert [h["tool_name"] for h in history] == ["write_file", "copyFile", "write_file"]
+        assert [h.get("action_detail_truncated") for h in history] == [False, None, True]
 
     def test_history_entries_use_the_same_mapping(self, client):
         """History must be mapped too — the DB stores the raw tool name."""

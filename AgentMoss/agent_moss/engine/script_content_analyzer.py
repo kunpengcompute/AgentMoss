@@ -20,6 +20,7 @@
 """
 
 import ast
+import json
 import logging
 import os
 import re
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..rules_loader import compile_rule_regex, load_script_rules, resolve_keyword_set
+from .file_tool_paths import file_tool_name, file_transfer
 from .written_content_analyzer import extract_write_payload, is_file_write_action
 from .script_engine.backends.python_backend import (
     _LITERAL_PART,
@@ -1180,6 +1182,28 @@ def scan_script_chain_keywords(
 # ==================== 入口函数 ====================
 
 
+def _is_partial_write(tool: str, detail: str, content: str) -> bool:
+    """只判断工具及其参数，不能用正文中的示例判断是否为追加或编辑。"""
+    if not content.strip() or any(key in tool for key in ("edit", "searchreplace", "search_replace")):
+        return True
+    if re.match(r"^(?:写入文件|写入|编辑文件|编辑)\s*[:：].*?[（(]\s*追加\s*[)）]\s*—", detail):
+        return True
+    if detail.endswith(content):
+        # QwenPaw 的纯文本正文没有 JSON 参数包装。
+        return False
+    start = detail.find("{")
+    if start < 0:
+        return False
+    try:
+        args = json.loads(detail[start:])
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(args, dict) and (
+        str(args.get("mode", "")).lower() == "append" or args.get("append") is True
+        or "newString" in args or "new_string" in args
+    )
+
+
 def _history_script_contents(
     action_history: list[dict] | None, cwd: str,
 ) -> dict[str, str]:
@@ -1198,18 +1222,22 @@ def _history_script_contents(
     for entry in action_history:
         if not isinstance(entry, dict):
             continue
-        action_type = str(entry.get("action_type") or "")
-        if not is_file_write_action(action_type):
+        tool = file_tool_name(entry)
+        if not is_file_write_action(tool) or file_transfer(entry):
             continue
-        lowered = action_type.lower()
-        if "edit" in lowered or "searchreplace" in lowered or "search_replace" in lowered:
-            continue
-        payload = extract_write_payload(action_type, str(entry.get("action_detail") or ""))
+        detail = str(entry.get("action_detail") or "")
+        payload = extract_write_payload(tool, detail, require_content=False)
         if not payload:
             continue
         path, content = payload
-        if not path or not content or path.startswith("~") or "$" in path:
+        if not path or path.startswith("~") or "$" in path:
             continue
+        # 旧网关可能只留下 write。追加、精确编辑、空正文都不能恢复完整脚本。
+        partial = _is_partial_write(tool, detail, content)
+        # 新插件显式标记截断。旧版 QwenPaw 在历史/当前动作分别截到
+        # 2000/8000 字符，恰好触顶且未标记的记录无法证明正文完整。
+        truncated = entry.get("action_detail_truncated")
+        incomplete = partial or truncated is True or (truncated is None and len(detail) in (2000, 8000))
         if not os.path.isabs(path):
             base = entry.get("cwd") or cwd
             if not isinstance(base, str) or not base:
@@ -1217,13 +1245,18 @@ def _history_script_contents(
             path = os.path.join(base, path)
         if not os.path.isabs(path):
             continue
-        contents[os.path.normpath(path)] = content
-        # tracker 的 _resolve_path 会 resolve 符号链接；同一文件两种写法都登记，
-        # 避免 /opt/sandbox → /data 这类软链导致历史正文匹配不上。
+        keys = {os.path.normpath(path)}
+        # tracker 会解析符号链接，原路径与解析后的路径要同步更新。
         try:
-            contents[str(Path(path).resolve())] = content
+            keys.add(str(Path(path).resolve()))
         except OSError:
             pass
+        for key in keys:
+            if incomplete:
+                # 后一次覆盖不完整，也不能回退到覆盖前的旧正文。
+                contents.pop(key, None)
+            else:
+                contents[key] = content
     return contents
 
 

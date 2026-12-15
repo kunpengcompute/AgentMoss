@@ -81,6 +81,7 @@ class ActionHistoryItem(BaseModel):
     """
     action_type: str = ""
     action_detail: str = ""
+    action_detail_truncated: bool | None = None
     output: str = ""
     called_at: str = ""
 

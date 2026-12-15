@@ -21,7 +21,7 @@ import os
 import re
 import time
 
-from .file_tool_paths import is_transfer_args, split_path_body
+from .file_tool_paths import is_single_file_tool, is_transfer_args, split_path_body
 from .types import HeuristicResult
 from ..rules_loader import load_heuristic_rules
 
@@ -35,16 +35,6 @@ _MAX_CONTENT = int(_CFG.get("max_content_bytes") or 262144)
 _MAX_SCAN = int(_CFG.get("max_scan_bytes") or 65536)
 _MAX_MS = int(_CFG.get("max_scan_ms") or 100)
 
-#: 单文件写工具（action_type 已小写）。applyPatch 是多文件 diff，不做内容命令分析。
-_WRITE_TOOL_EXACT = {
-    "write", "write_file", "file_write", "writefile", "edit", "edit_file",
-    "file_edit", "editfile", "searchreplace", "search_replace",
-    # 通用 workspace 工具名（ClawPartner/QwenPaw 等宿主常用），语义明确：
-    # workspace_write_file 写单个文件，workspace_edit_file 编辑单个文件。
-    "workspace_write_file", "workspace_edit_file",
-    "workspace_writefile", "workspace_editfile",
-}
-_WRITE_TOOL_SUFFIXES = ("-writefile", "-editfile", "-searchreplace")
 _APPLY_PATCH_SUFFIX = ("applypatch", "apply_patch", "-applypatch")
 
 #: OpenDesk/通用调用方的 command 文本前缀：`写入文件: <path> [ (追加) ] —`
@@ -70,11 +60,7 @@ _PY_DANGEROUS_CALL_RE = re.compile(
 def is_file_write_action(action_type: str) -> bool:
     """action_type 是否为文件写入/编辑工具。"""
     at = (action_type or "").lower()
-    if at in _WRITE_TOOL_EXACT:
-        return True
-    if any(at.endswith(s) for s in _WRITE_TOOL_SUFFIXES):
-        return True
-    return False
+    return at == "write" or is_single_file_tool(at)
 
 
 def _is_apply_patch(action_type: str) -> bool:
@@ -110,7 +96,7 @@ def extract_write_payload(
             return path, content
     # 首行是声明路径。仅 Deep Agents 的参数包装需要解出 content，
     # 不能用正文中的 path 覆盖声明位置。
-    declared = split_path_body(detail) if is_file_write_action(action_type) else None
+    declared = split_path_body(detail, single_file=is_single_file_tool(action_type))
     if declared:
         path, content = declared
         if content.lstrip().startswith("{"):
@@ -128,7 +114,7 @@ def extract_write_payload(
     # 2026-12 客户误报：这种形态解析失败会退回 L1 全文命令扫描，把 Markdown
     # 正文里的 `$(...)` 代码示例、`~80` 数字等当成可执行命令。
     stripped = detail.strip()
-    _pm = re.match(r"^(\S+)\s+(\{[\s\S]*\})\s*$", stripped)
+    _pm = re.match(r"^(\S+)[ \t]+(\{[\s\S]*\})\s*$", stripped)
     if _pm:
         try:
             obj = json.loads(_pm.group(2))

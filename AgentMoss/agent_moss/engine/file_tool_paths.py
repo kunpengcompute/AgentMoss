@@ -25,20 +25,48 @@ _DEST = {
 }
 
 
+#: 单文件写工具（action_type 已小写）。applyPatch 是多文件 diff，不做内容命令分析。
+_WRITE_TOOL_EXACT = {
+    "write_file", "file_write", "writefile", "edit", "edit_file",
+    "file_edit", "editfile", "searchreplace", "search_replace",
+    # 通用 workspace 工具名（ClawPartner/QwenPaw 等宿主常用），语义明确：
+    # workspace_write_file 写单个文件，workspace_edit_file 编辑单个文件。
+    "workspace_write_file", "workspace_edit_file",
+    "workspace_writefile", "workspace_editfile",
+}
+_WRITE_TOOL_SUFFIXES = ("-writefile", "-editfile", "-searchreplace")
+
+
+def is_single_file_tool(tool: str) -> bool:
+    """仅明确的单文件写入/编辑工具可以将首行后的任意文本视作正文。"""
+    name = (tool or "").lower()
+    return name in _WRITE_TOOL_EXACT or name.endswith(_WRITE_TOOL_SUFFIXES)
+
+
+def file_tool_name(action: dict) -> str:
+    """统一网关保留的原工具名和直接调用名，兼容 copyFile、copy_file 等。"""
+    name = str(action.get("tool_name") or action.get("action_type") or "").strip().lower()
+    compact = name.replace("_", "").replace("-", "")
+    return {"copyfile": "copy_file", "movefile": "move_file", "writefile": "write_file"}.get(compact, name)
+
+
 def file_transfer(action: dict[str, str]) -> FileTransfer | None:
     """识别复制、移动和带保存位置的下载。缺少原工具名时不能假设源只读。"""
-    kind = action.get("action_type", "").lower()
-    if kind not in _READ and kind not in _WRITE:
+    kind = str(action.get("action_type") or "").lower()
+    tool = file_tool_name(action)
+    transfer_tool = tool in {"copy_file", "move_file"}
+    if not transfer_tool and kind not in _READ and kind not in _WRITE:
         return None
-    tool = (action.get("tool_name") or kind).lower()
-    detail = action.get("action_detail", "").strip()
+    detail = str(action.get("action_detail") or "").strip()
     download = "download" in tool
     if not detail.startswith("{"):
-        # QwenPaw 以换行连接参数。普通 write 的第二行是正文，不能按目的路径处理。
-        if tool in {"copy_file", "move_file"}:
-            lines = detail.splitlines()
-            if len(lines) >= 2:
-                return FileTransfer((lines[0],), tuple(lines[1:]), tool == "move_file")
+        # 旧 QwenPaw 可能先输出 target，再输出 source。旧网关还可能只留下
+        # write。没有具名参数时，所有候选路径都可能被读写，不能按位置豁免。
+        if "\n" in detail and (transfer_tool or (kind == "write" and not is_single_file_tool(tool))):
+            declared = _split_path_lines(detail)
+            if transfer_tool or (declared and not _has_named_body(declared[1])):
+                paths = tuple(line.strip().strip("'\"") for line in detail.splitlines() if line.strip())
+                return FileTransfer(paths, paths, False)
         if download or (kind == "read" and "://" in detail and "\n" in detail):
             paths = tuple(line for line in detail.splitlines()
                           if line and "://" not in line and not re.search(r"[|;<>]", line))
@@ -85,8 +113,7 @@ def is_transfer_args(obj: dict) -> bool:
     return _transfer_args(obj, "write", "write") is not None
 
 
-def split_path_body(detail: str) -> tuple[str, str] | None:
-    """QwenPaw / Deep Agents 首行声明路径，正文内的 JSON 路径字段不覆盖首行。"""
+def _split_path_lines(detail: str) -> tuple[str, str] | None:
     head, sep, body = detail.partition("\n")
     head = head.strip()
     if not sep or not head or head.startswith(("{", "[")):
@@ -98,3 +125,25 @@ def split_path_body(detail: str) -> tuple[str, str] | None:
     if head in ("", "?", "-"):
         return None
     return head, body
+
+
+def _has_named_body(body: str) -> bool:
+    """Deep Agents 的具名正文格式即使没有原工具名也可识别。"""
+    if not body.lstrip().startswith("{"):
+        return False
+    try:
+        args = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(args, dict) and not is_transfer_args(args)
+        and any(isinstance(args.get(k), str) for k in ("content", "newString", "new_string"))
+    )
+
+
+def split_path_body(detail: str, *, single_file: bool = False) -> tuple[str, str] | None:
+    """QwenPaw / Deep Agents 首行声明路径，正文内的 JSON 路径字段不覆盖首行。"""
+    declared = _split_path_lines(detail)
+    if declared and (single_file or _has_named_body(declared[1])):
+        return declared
+    return None

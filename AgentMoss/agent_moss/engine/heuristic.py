@@ -28,7 +28,7 @@ from ..infra.rules_mode import is_builtin_only, is_hot_reload_enabled
 from ..infra.paths import asset_dir, resolve_runtime_product_path
 from ..rules_loader import load_heuristic_rules
 from .types import HeuristicResult
-from .file_tool_paths import file_transfer
+from .file_tool_paths import file_tool_name, file_transfer
 
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
@@ -669,9 +669,10 @@ class SensitivePathChecker:
         # 目标路径本身敏感时仍按原规则拦（2026-12 客户误报：审计 CSV 正文
         # 引用 `.env` 被当凭据访问）。
         write_target: str | None = None
-        multi_file_tool = (a_next.get("tool_name") or action_type).lower() in {"copy_file", "move_file"}
+        tool = file_tool_name(a_next)
+        multi_file_tool = tool in {"copy_file", "move_file"}
         if not transfer and not multi_file_tool and is_write_op and is_file_write_action(action_type):
-            payload = extract_write_payload(action_type, action_detail_raw, require_content=False)
+            payload = extract_write_payload(tool, action_detail_raw, require_content=False)
             if payload is not None:
                 write_target = payload[0]
             else:
@@ -5666,14 +5667,15 @@ class HeuristicDetector:
         # 2. 关键命令正则
         from .written_content_analyzer import handles_written_content
 
-        handled_write = handles_written_content(action_type, action_detail_raw)
+        payload_type = file_tool_name(a_next) if action_type == "write" else action_type
+        handled_write = handles_written_content(payload_type, action_detail_raw)
         if handled_write:
             # 写文件/编辑：content 不是「本次执行的命令」。按目标语言分析：
             # 文档/数据不跑命令执行检测；shell/python 用对应解析器只扫危险片段。
             # 用原始 action_detail（保留路径/内容大小写）。
             best: HeuristicResult = (
                 analyze_written_content(
-                    action_type,
+                    payload_type,
                     action_detail_raw,
                     self._command_scanner,
                     literal_stripper=_strip_literal_text_segments,
@@ -5690,7 +5692,7 @@ class HeuristicDetector:
         # 只扫两条真正会生效的通道：写入指令源（instruction）/ 输出文本（output）。
         # user prompt、reason、普通命令参数、数据文档正文都不再参与 L1 关键词判定，
         # 用户级越狱交给 L3（L3 始终能看到完整 prompt）。
-        source = _injection_scan_source(action_type, action_detail_raw, handled_write)
+        source = _injection_scan_source(payload_type, action_detail_raw, handled_write)
         injection_text = action_detail_raw.lower() if source else ""
         python_walk_onerror_only = False
         if (
@@ -5726,7 +5728,7 @@ class HeuristicDetector:
             if handled_write:
                 from .written_content_analyzer import extract_write_payload
 
-                payload = extract_write_payload(action_type, action_detail_raw)
+                payload = extract_write_payload(payload_type, action_detail_raw)
                 if payload:
                     content = payload[1]
             _reasons = {

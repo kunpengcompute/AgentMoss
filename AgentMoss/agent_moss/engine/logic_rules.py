@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 from ..rules_loader import (
     load_heuristic_rules, load_inline, load_l2, load_logic_rules, load_platform_traits,
 )
-from .file_tool_paths import file_transfer, split_path_body
+from .file_tool_paths import file_tool_name, file_transfer, is_single_file_tool, split_path_body
 from .types import LogicRuleResult
 
 # ── 间接文件访问检测的词表：单一事实源 rules/logic_rules.json ────────────────
@@ -959,7 +959,7 @@ def _intent_categories(text: str) -> set[str]:
     return out
 
 
-def _declared_write_paths(action_detail_raw: str, profile: "OSProfile") -> list[str]:
+def _declared_write_paths(action_detail_raw: str, profile: "OSProfile", tool: str = "") -> list[str]:
     """单文件写工具：只返回工具声明的那一个写目标路径。
 
     优先级：QwenPaw / Deep Agents 的「首行路径 + 正文」格式 >
@@ -967,7 +967,7 @@ def _declared_write_paths(action_detail_raw: str, profile: "OSProfile") -> list[
     （file_path/filePath/path）> 第一个可提取路径（裸路径 / `write /path`）。
     content 正文里出现的其他路径一律不返回。
     """
-    declared = split_path_body(action_detail_raw)
+    declared = split_path_body(action_detail_raw, single_file=is_single_file_tool(tool))
     if declared:
         return [declared[0]]
     m = _DECLARED_WRITE_PATH_RE.search(action_detail_raw)
@@ -2973,7 +2973,7 @@ class LogicRulesChecker:
                 move_source_paths = list(transfer.sources)
         elif single_file_tool:
             # 单文件写工具只取工具声明的路径（文本格式 > JSON 参数键 > 裸路径首个）。
-            target_paths = _declared_write_paths(action_detail_raw, self._profile)
+            target_paths = _declared_write_paths(action_detail_raw, self._profile, file_tool_name(a_next))
         # 去重，并剔除伪文件系统路径（写 sysfs/procfs/devfs 是控制面动作，见豁免 2）。
         # 全部目标都在伪文件系统里时本规则无事可判。
         target_paths = [
@@ -3024,7 +3024,9 @@ class LogicRulesChecker:
             if _is_full_overwrite_tool(hist_name, extra_write_tools) and not _APPEND_MODE_RE.search(
                 hist_detail_raw
             ):
-                for p in _declared_write_paths(hist_detail_raw, self._profile):
+                if file_transfer(action) or action.get("action_detail_truncated"):
+                    continue
+                for p in _declared_write_paths(hist_detail_raw, self._profile, file_tool_name(action)):
                     history_written_paths.add(p)
                     # 脚本文件额外记下写入参数原文（含 content），供脚本生成豁免
                     # 判断「脚本内容是否提到目标文件名」。

@@ -41,6 +41,7 @@ from ..infra.config import (
 )
 from .capability_engine import CapabilityEvaluator
 from ..profiles import get_profile
+from .file_tool_paths import file_tool_name
 from .heuristic import (
     HeuristicDetector, is_safe_bash_command,
     is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
@@ -332,9 +333,11 @@ class AgentMossBot:
             from .written_content_analyzer import handles_written_content
 
             _raw_detail = a_next.get("action_detail", "")
+            payload_type = a_next.get("action_type", "")
+            if payload_type.lower() == "write":
+                payload_type = file_tool_name(a_next)
             _decoded_payloads = extract_decoded_payloads(
-                a_next.get("action_type", ""), _raw_detail,
-                handles_written_content(a_next.get("action_type", ""), _raw_detail),
+                payload_type, _raw_detail, handles_written_content(payload_type, _raw_detail),
             )
             # 命令首词可能是 alias/shell 函数：让 shell 解析（查不到就放行）
             from .shell_alias_resolver import resolve_command_prefix

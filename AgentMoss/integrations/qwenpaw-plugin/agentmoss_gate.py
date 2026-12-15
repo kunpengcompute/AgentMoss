@@ -137,7 +137,7 @@ def _msg_text(msg: Any) -> str:
     return str(content)
 
 
-def _msg_tool_calls(msg: Any) -> list[dict[str, str]]:
+def _msg_tool_calls(msg: Any) -> list[dict[str, Any]]:
     """真实工具调用块（ToolCallBlock）→ [{action_type, action_detail}]。
 
     历史动作必须取自 ToolCallBlock（``name`` + ``input``），**不能**用
@@ -147,7 +147,7 @@ def _msg_tool_calls(msg: Any) -> list[dict[str, str]]:
     content = getattr(msg, "content", None)
     if not isinstance(content, (list, tuple)):
         return []
-    calls: list[dict[str, str]] = []
+    calls: list[dict[str, Any]] = []
     for block in content:
         if _block_type(block) != "tool_call":
             continue
@@ -161,10 +161,12 @@ def _msg_tool_calls(msg: Any) -> list[dict[str, str]]:
             continue
         # Unescape the raw JSON input — a JSON-escaped Windows path would
         # otherwise reach AgentMoss with doubled separators and match nothing.
-        calls.append({
-            "action_type": name,
-            "action_detail": _raw_input_text(raw)[:2000],
-        })
+        detail = _raw_input_text(raw, tool_name=name)
+        call: dict[str, Any] = {"action_type": name, "action_detail": detail[:2000]}
+        # 只有触及历史长度上限时，才需要区分完整正文和截断片段。
+        if len(detail) >= 2000:
+            call["action_detail_truncated"] = len(detail) > 2000
+        calls.append(call)
     return calls
 
 
@@ -274,8 +276,8 @@ _PRIMARY_INPUT_KEYS = (
 )
 
 
-def _tool_input_text(tool_input: dict[str, Any]) -> str:
-    """Render tool input for AgentMoss, **without JSON escaping**.
+def _tool_input_text(tool_input: dict[str, Any], *, tool_name: str = "") -> str:
+    """Keep transfer argument names. Render other inputs without JSON escaping.
 
     JSON-dumping the input dict escapes backslashes — ``C:\\Windows`` becomes
     ``C:\\\\Windows`` in the emitted text — so every Windows path rule (which
@@ -285,6 +287,12 @@ def _tool_input_text(tool_input: dict[str, Any]) -> str:
     """
     if not tool_input:
         return ""
+    # 复制/移动的 target 可能排在 source 前，只有具名参数能表达方向。
+    # 独立插件不依赖 AgentMoss 包。超长参数退回原始文本，避免发送残缺 JSON。
+    if tool_name.lower().replace("_", "").replace("-", "") in {"copyfile", "movefile"}:
+        encoded = json.dumps(tool_input, ensure_ascii=False, default=str)
+        if len(encoded) <= 8000:
+            return encoded
     parts: list[str] = []
     for key in _PRIMARY_INPUT_KEYS:
         value = tool_input.get(key)
@@ -305,10 +313,10 @@ def _tool_input_text(tool_input: dict[str, Any]) -> str:
         return str(tool_input)[:8000]
 
 
-def _raw_input_text(raw: Any) -> str:
+def _raw_input_text(raw: Any, *, tool_name: str = "") -> str:
     """``ToolCallBlock.input`` (a raw JSON string) → the same unescaped form."""
     if isinstance(raw, dict):
-        return _tool_input_text(raw)
+        return _tool_input_text(raw, tool_name=tool_name)
     text = str(raw or "")
     if not text.strip():
         return ""
@@ -317,7 +325,7 @@ def _raw_input_text(raw: Any) -> str:
     except (json.JSONDecodeError, TypeError, ValueError):
         return text[:8000]
     if isinstance(parsed, dict):
-        return _tool_input_text(parsed)
+        return _tool_input_text(parsed, tool_name=tool_name)
     return str(parsed)[:8000]
 
 
@@ -370,7 +378,7 @@ class AgentMossGateMiddleware(MiddlewareBase):
 
         # Build AgentGate payload
         ctx = _extract_session_context(agent)
-        command = _tool_input_text(tool_input)
+        command = _tool_input_text(tool_input, tool_name=tool_name)
         prompt_history = ctx["prompt_turns"]
         if prompt_history:
             # The current intent is sent in user_prompt. Keep the last row

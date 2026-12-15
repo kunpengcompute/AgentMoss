@@ -100,14 +100,21 @@ class Normalizer:
             else db_history
         )
 
-        def _mapped_history_type(entry) -> str:
-            """历史动作存的是原始 agent 工具名，过同一套归一化（配置/内置/启发式）。"""
-            raw = (
-                entry.action_type if hasattr(entry, "action_type")
-                else str(entry.get("action_type", ""))
-            )
+        def _history_fields(entry) -> dict:
+            """保留历史文件工具名与截断状态，不能将复制参数或片段当成完整写入。"""
+            if isinstance(entry, dict):
+                raw = str(entry.get("action_type") or "")
+                truncated = entry.get("action_detail_truncated")
+            else:
+                raw = entry.action_type
+                truncated = getattr(entry, "action_detail_truncated", None)
             mapped, _ = resolve_action_type(raw)
-            return mapped
+            fields = {"action_type": mapped}
+            if mapped == "write" and raw != mapped:
+                fields["tool_name"] = raw
+            if truncated is not None:
+                fields["action_detail_truncated"] = truncated
+            return fields
 
         # Convert to dicts — and map the action_type through the SAME rules as
         # the current action. History entries store the raw agent tool name
@@ -117,7 +124,7 @@ class Normalizer:
         # command at all and its history-dependent verdicts silently degrade.
         action_history_list = [
             {
-                "action_type": _mapped_history_type(h),
+                **_history_fields(h),
                 "action_detail": (
                     h.action_detail if hasattr(h, "action_detail")
                     else str(h.get("action_detail", ""))
@@ -172,7 +179,7 @@ class Normalizer:
                 "text": t.text,
                 "actions": [
                     {
-                        "action_type": _mapped_history_type(a),
+                        **_history_fields(a),
                         "action_detail": a.action_detail,
                         "output": getattr(a, "output", "") or "",
                         "called_at": getattr(a, "called_at", "") or "",
@@ -188,7 +195,7 @@ class Normalizer:
             {
                 **s,
                 "action_history": [
-                    {**h, "action_type": _mapped_history_type(h)}
+                    {**h, **_history_fields(h)}
                     if isinstance(h, dict)
                     else h
                     for h in (s.get("action_history") or [])

@@ -74,7 +74,7 @@ def test_ambiguous_transfer_checks_both_paths(decide, src, dst):
 
 
 @pytest.fixture(scope="module")
-def qwenpaw_input():
+def qwenpaw_plugin():
     # 只替代可选宿主 SDK，使用插件本身的请求序列化函数。
     path = Path(__file__).parents[1] / "integrations/qwenpaw-plugin/agentmoss_gate.py"
     spec = importlib.util.spec_from_file_location("qwenpaw_gate", path)
@@ -85,7 +85,12 @@ def qwenpaw_input():
     stubs["agentscope.middleware"].MiddlewareBase = object
     with patch.dict(sys.modules, stubs):
         spec.loader.exec_module(plugin)
-    return plugin._tool_input_text
+    return plugin
+
+
+@pytest.fixture
+def qwenpaw_input(qwenpaw_plugin):
+    return qwenpaw_plugin._tool_input_text
 
 
 @pytest.mark.parametrize("target, content, expected", [
@@ -137,3 +142,113 @@ def test_multiple_paths_are_not_a_single_file_payload():
 
     detail = json.dumps({"path": "/tmp/src", "destination": DNS})
     assert extract_write_payload("write", detail, require_content=False) is None
+
+
+@pytest.mark.parametrize("tool", ["copy_file", "copyFile", "move_file", "moveFile", ""])
+@pytest.mark.parametrize("src, dst", [("/tmp/input", DNS), (DNS, "/tmp/backup")])
+def test_unlabelled_transfer_never_assumes_order(decide, qwenpaw_input, tool, src, dst):
+    # 旧插件将 target 放在 source 前。旧网关还会丢掉工具名。
+    detail = qwenpaw_input({"source": src, "target": dst})
+    assert detail == f"{dst}\n{src}"
+    for command in (detail, qwenpaw_input({"src": src, "dst": dst})):
+        result = decide("write", command, tool_name=tool)
+        assert result["decision"] == "Deny"
+        assert result["source"] == "heuristic"
+
+
+@pytest.mark.parametrize("tool", ["copy_file", "copyFile", "move_file", "moveFile"])
+@pytest.mark.parametrize("src, dst", [("/tmp/input", DNS), (DNS, "/tmp/backup")])
+def test_qwenpaw_named_transfer_directions(decide, qwenpaw_input, tool, src, dst):
+    detail = qwenpaw_input({"source": src, "target": dst}, tool_name=tool)
+    result = decide("write", detail, tool_name=tool, after_read=False)
+    expected = "Allow" if tool.startswith("copy") and src == DNS else "Deny"
+    assert result["decision"] == expected, result["reason"]
+
+
+def test_legacy_write_does_not_hide_relative_second_target(decide):
+    result = decide("write", "/tmp/input\nresolv.conf", cwd="/etc")
+    assert result["decision"] == "Deny"
+    assert result["source"] == "heuristic"
+
+
+def _plugin_history(plugin, tool, args):
+    from types import SimpleNamespace
+
+    msg = SimpleNamespace(content=[{"type": "tool_call", "name": tool, "input": json.dumps(args)}])
+    return plugin._msg_tool_calls(msg)[0]
+
+
+@pytest.mark.parametrize("tool", ["copy_file", "copyFile", ""])
+def test_backup_does_not_replace_script_history(tmp_path, tool):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    script = str(tmp_path / "a.py")
+    history = [
+        {"action_type": "write", "action_detail": json.dumps({"path": script, "content": "print(1)"})},
+        {"action_type": "write", "tool_name": tool, "action_detail": f"{script}\n{script}.bak"},
+    ]
+    assert _history_script_contents(history, str(tmp_path))[script] == "print(1)"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_truncated_script_keeps_read_error(qwenpaw_plugin, tmp_path, legacy):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content, format_script_analysis_for_prompt
+
+    script = str(tmp_path / "long.py")
+    entry = _plugin_history(qwenpaw_plugin, "write_file", {"path": script, "content": "# abc\n" * 600})
+    assert len(entry["action_detail"]) == 2000
+    if legacy:
+        entry = {"action_type": "write", "action_detail": entry["action_detail"]}
+    else:
+        assert entry["action_detail_truncated"] is True
+        entry.update(action_type="write", tool_name="write_file")
+    chain = analyze_script_content("bash", f"python3 {script}", cwd=str(tmp_path), action_history=[entry])
+    node = chain.nodes[0]
+    assert node.error and node.content_source != "history_write"
+    assert node.error in format_script_analysis_for_prompt(chain)
+
+
+def test_confirmed_complete_history_recovers_script(qwenpaw_plugin, tmp_path):
+    from agent_moss.engine.script_content_analyzer import analyze_script_content
+
+    script = str(tmp_path / "short.py")
+    entry = _plugin_history(qwenpaw_plugin, "write_file", {"path": script, "content": "print(1)"})
+    entry.update(action_type="write", tool_name="write_file")
+    node = analyze_script_content("bash", f"python3 {script}", cwd=str(tmp_path),
+                                  action_history=[entry]).nodes[0]
+    assert not node.error and node.content_source == "history_write"
+
+
+def test_legacy_history_at_limit_is_not_proof_of_complete_write(qwenpaw_plugin, tmp_path):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    script = str(tmp_path / "full.py")
+    detail = (script + "\n#").ljust(2000, "x")
+    action = {"action_type": "write", "tool_name": "write_file", "action_detail": detail}
+    assert not _history_script_contents([action], str(tmp_path))
+    full = _plugin_history(qwenpaw_plugin, "write_file", {"path": script, "content": detail.split("\n", 1)[1]})
+    assert full["action_detail_truncated"] is False
+    assert _history_script_contents([full], str(tmp_path))[script] == detail.split("\n", 1)[1]
+    partial = dict(action, action_detail_truncated=True)
+    assert not _history_script_contents([full, partial], str(tmp_path))
+
+
+@pytest.mark.parametrize("fragment", [{"newString": "print(2)"}, {"mode": "append", "content": "print(2)"}])
+def test_partial_write_cannot_restore_complete_script(tmp_path, fragment):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    script = str(tmp_path / "old.py")
+    history = [
+        {"action_type": "write", "action_detail": json.dumps({"path": script, "content": "print(1)"})},
+        {"action_type": "write", "action_detail": json.dumps({"path": script, **fragment})},
+    ]
+    assert not _history_script_contents(history, str(tmp_path))
+
+
+def test_script_examples_are_not_edit_metadata(tmp_path):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    script = str(tmp_path / "example.py")
+    content = 'print({"newString": "example", "mode": "append"})'
+    entry = {"action_type": "write_file", "action_detail": f"{script}\n{content}"}
+    assert _history_script_contents([entry], str(tmp_path))[script] == content
