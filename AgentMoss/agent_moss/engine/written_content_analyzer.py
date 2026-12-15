@@ -105,7 +105,7 @@ def extract_write_payload(
             except (ValueError, RecursionError):
                 obj = None
             if isinstance(obj, dict) and not {"path", "file_path", "filePath"}.intersection(obj):
-                value = obj.get("content") or obj.get("newString") or obj.get("new_string")
+                value = obj.get("content", obj.get("newString", obj.get("new_string")))
                 if isinstance(value, str):
                     content = value
         return (path, content) if content.strip() or not require_content else None

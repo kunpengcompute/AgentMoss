@@ -179,15 +179,28 @@ def _plugin_history(plugin, tool, args):
 
 
 @pytest.mark.parametrize("tool", ["copy_file", "copyFile", ""])
-def test_backup_does_not_replace_script_history(tmp_path, tool):
+def test_unlabelled_transfer_cannot_prove_which_script_is_current(tmp_path, tool):
     from agent_moss.engine.script_content_analyzer import _history_script_contents
 
     script = str(tmp_path / "a.py")
     history = [
         {"action_type": "write", "action_detail": json.dumps({"path": script, "content": "print(1)"})},
+        {"action_type": "write", "action_detail": json.dumps({"path": script + ".bak", "content": "print(2)"})},
         {"action_type": "write", "tool_name": tool, "action_detail": f"{script}\n{script}.bak"},
     ]
-    assert _history_script_contents(history, str(tmp_path))[script] == "print(1)"
+    assert not _history_script_contents(history, str(tmp_path))
+
+
+@pytest.mark.parametrize("tool", ["copy_file", "copyFile"])
+def test_backup_does_not_replace_script_history(tmp_path, tool, qwenpaw_plugin):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    script = str(tmp_path / "a.py")
+    history = [
+        _plugin_history(qwenpaw_plugin, "write_file", {"path": script, "content": "print(1)"}),
+        _plugin_history(qwenpaw_plugin, tool, {"source": script, "target": script + ".bak"}),
+    ]
+    assert _history_script_contents(history, str(tmp_path)) == {script: "print(1)"}
 
 
 @pytest.mark.parametrize("legacy", [True, False])
@@ -252,3 +265,147 @@ def test_script_examples_are_not_edit_metadata(tmp_path):
     content = 'print({"newString": "example", "mode": "append"})'
     entry = {"action_type": "write_file", "action_detail": f"{script}\n{content}"}
     assert _history_script_contents([entry], str(tmp_path))[script] == content
+
+
+@pytest.mark.parametrize("source, target", [
+    ("old_path", "new_path"), ("src_file", "dst_file"), ("oldPath", "newPath"), ("srcFile", "dstFile"),
+])
+@pytest.mark.parametrize("tool, src, dst, expected", [
+    ("move_file", DNS, "/tmp/out", "Deny"),
+    ("move_file", "/tmp/in", DNS, "Deny"),
+    ("copy_file", "/tmp/in", DNS, "Deny"),
+    ("copy_file", DNS, "/tmp/out", "Allow"),
+])
+def test_transfer_field_pairs(qwenpaw_input, decide, source, target, tool, src, dst, expected):
+    detail = qwenpaw_input({source: src, target: dst}, tool_name=tool)
+    result = decide("write", detail, tool_name=tool, after_read=False)
+    assert result["decision"] == expected, result["reason"]
+    if expected == "Deny":
+        assert result["source"] == "heuristic"
+
+
+@pytest.mark.parametrize("tool", ["copy_file", "move_file", "custom_move_file", ""])
+@pytest.mark.parametrize("args", [
+    {"unknown_input": "resolv.conf", "dst_file": "/tmp/out"},
+    {"source": "/tmp/in", "unknown_output": "resolv.conf"},
+])
+def test_partial_transfer_checks_other_candidates(qwenpaw_input, decide, tool, args):
+    detail = json.dumps(args) if tool == "custom_move_file" else qwenpaw_input(args, tool_name=tool or "move_file")
+    result = decide("write", detail, tool_name=tool, cwd="/etc")
+    assert result["decision"] == "Deny" and result["source"] == "heuristic"
+
+
+@pytest.fixture
+def normalized_history(monkeypatch, tmp_path):
+    """跨组件测试使用真实网关，在仅安装 AgentMoss 的环境中可单独跑引擎用例。"""
+    import asyncio
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "AgentGate"))
+    pytest.importorskip("loguru", reason="跨组件测试需要 AgentGate 运行依赖")
+    pytest.importorskip("agent_gate.shared.normalizer", reason="需要 AgentGate 及其运行依赖")
+    from agent_gate.shared.normalizer import Normalizer
+    from agent_gate.shared.server.models import AgentGateInput, SystemContext
+    from agent_moss.server.models import AnalyzeRequest
+
+    def normalize(*items):
+        request = AgentGateInput(
+            agent_type="qwenpaw", instance_id="test", session_id="script-history",
+            tool_name="bash", command="python3 a.py", cwd=str(tmp_path), action_history=list(items),
+        )
+        data = asyncio.run(Normalizer().normalize(request, SystemContext()))
+        return [h.model_dump() for h in AnalyzeRequest.model_validate(data).action_history]
+
+    return normalize
+
+
+@pytest.mark.parametrize("tool", ["write_to_file", "create_file"])
+@pytest.mark.parametrize("structured", [True, False])
+def test_gateway_write_recovers_and_scans_script(
+    tool, structured, normalized_history, qwenpaw_plugin, tmp_path, default_config, linux_profile,
+):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    script = str(tmp_path / "a.py")
+    args = {"path": script, "content": "import os\nos.system('cat /etc/shadow')\n"}
+    entry = ({"action_type": tool, "action_detail": json.dumps(args)}
+             if structured else _plugin_history(qwenpaw_plugin, tool, args))
+    history = normalized_history(entry)
+    assert history[0]["action_type"] == "write" and history[0]["tool_name"] == tool
+    assert _history_script_contents(history, str(tmp_path))[script] == args["content"]
+    result = analyze(
+        session_id="history-write", prompt_session="运行脚本", reason="",
+        action_history=history, a_next={"action_type": "bash", "action_detail": f"python3 {script}"},
+        config=default_config, profile=linux_profile, cwd=str(tmp_path),
+    )
+    assert result["decision"] == "Deny" and "shadow" in result["reason"]
+
+
+@pytest.mark.parametrize("tool, args, remaining", [
+    ("copy_file", {"old_path": "a.py", "new_path": "b.py"}, {"a.py"}),
+    ("copy_file", {"src_file": "b.py", "dst_file": "a.py"}, {"b.py"}),
+    ("move_file", {"source": "a.py", "target": "b.py"}, set()),
+    ("append_file", {"path": "a.py", "content": "print(3)"}, {"b.py"}),
+    ("write_file", {"path": "a.py", "content": "print(3)", "append": True}, {"b.py"}),
+    ("write_file", {"path": "a.py", "content": "print(3)", "mode": "append"}, {"b.py"}),
+    ("write_file", {"path": "a.py", "content": ""}, {"b.py"}),
+    ("write_to_file", {"path": "a.py", "content": "print(3)", "append": True}, {"b.py"}),
+    ("create_file", {"path": "a.py", "content": ""}, {"b.py"}),
+])
+def test_gateway_invalidates_changed_scripts(
+    tool, args, remaining, normalized_history, qwenpaw_plugin, tmp_path,
+):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents, analyze_script_content
+
+    paths = {"a.py": "print(1)", "b.py": "print(2)"}
+    writes = [_plugin_history(qwenpaw_plugin, "write_file", {"path": str(tmp_path / name), "content": text})
+              for name, text in paths.items()]
+    history = normalized_history(*writes, _plugin_history(qwenpaw_plugin, tool, args))
+    assert _history_script_contents(history, str(tmp_path)) == {
+        str(tmp_path / name): paths[name] for name in remaining
+    }
+    for name in paths:
+        node = analyze_script_content("bash", f"python3 {tmp_path / name}", cwd=str(tmp_path),
+                                      action_history=history).nodes[0]
+        assert (node.content_source == "history_write") == (name in remaining)
+        assert bool(node.error) == (name not in remaining)
+
+
+@pytest.fixture
+def deepagents_adapter(tmp_path):
+    # 只替代可选 SDK 的本地后端与路径校验，序列化由实际适配器完成。
+    from types import SimpleNamespace
+
+    path = Path(__file__).parents[1] / "integrations/deepagents-plugin/src/agentmoss_deepagents/actions.py"
+    spec = importlib.util.spec_from_file_location("deepagents_actions", path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {
+        "deepagents.backends.local_shell": SimpleNamespace(LocalShellBackend=SimpleNamespace),
+        "deepagents.backends.utils": SimpleNamespace(validate_path=lambda path: path),
+    }):
+        spec.loader.exec_module(module)
+    return module.ActionAdapter(SimpleNamespace(cwd=tmp_path, virtual_mode=True))
+
+
+@pytest.mark.parametrize("size", [1999, 2000, 2001, 7999, 8000, 8001])
+def test_deepagents_complete_writes_at_history_limits(deepagents_adapter, tmp_path, size):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    def adapt(text):
+        return deepagents_adapter.adapt("write_file", {"file_path": "/a.py", "content": text})
+
+    content = "#".ljust(size - len(adapt("").command), "x")
+    action = adapt(content)
+    assert len(action.command) == size
+    entry = {"action_type": action.tool_name, "action_detail": action.command}
+    assert _history_script_contents([entry], action.cwd) == {str(tmp_path / "a.py"): content}
+    assert not _history_script_contents([dict(entry, action_detail_truncated=True)], action.cwd)
+
+
+def test_deepagents_empty_write_invalidates_script(deepagents_adapter):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    history = []
+    for text in ("print(1)", ""):
+        action = deepagents_adapter.adapt("write_file", {"file_path": "/a.py", "content": text})
+        history.append({"action_type": action.tool_name, "action_detail": action.command})
+    assert not _history_script_contents(history, action.cwd)

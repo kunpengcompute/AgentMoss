@@ -316,15 +316,27 @@ def _tool_input_text(tool_input: dict[str, Any], *, tool_name: str = "") -> str:
 def _raw_input_text(raw: Any, *, tool_name: str = "") -> str:
     """``ToolCallBlock.input`` (a raw JSON string) → the same unescaped form."""
     if isinstance(raw, dict):
-        return _tool_input_text(raw, tool_name=tool_name)
-    text = str(raw or "")
-    if not text.strip():
-        return ""
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return text[:8000]
+        parsed = raw
+    else:
+        text = str(raw or "")
+        if not text.strip():
+            return ""
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return text[:8000]
     if isinstance(parsed, dict):
+        # 纯文本拼接会丢失 append 布尔值或把 mode 混进正文。历史保留路径
+        # 首行和追加标记，超长正文截断时仍能定位需要失效的文件。
+        append = parsed.get("append") is True or str(parsed.get("mode", "")).lower() == "append"
+        if append and tool_name.lower().replace("_", "").replace("-", "") in {
+            "write", "writefile", "filewrite", "writetofile", "createfile", "workspacewritefile",
+        }:
+            path = parsed.get("path") or parsed.get("file_path") or parsed.get("filepath")
+            if isinstance(path, str) and path:
+                body = json.dumps({"mode": "append", "content": parsed.get("content", "")},
+                                  ensure_ascii=False, default=str)
+                return (path + "\n" + body)[:8000]
         return _tool_input_text(parsed, tool_name=tool_name)
     return str(parsed)[:8000]
 

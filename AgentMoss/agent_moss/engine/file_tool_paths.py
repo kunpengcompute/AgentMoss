@@ -15,7 +15,10 @@ class FileTransfer:
 _READ = {"read", "read_file", "file_read", "filemgr-readfile"}
 _WRITE = {"write", "write_file", "file_write", "copy_file", "move_file"}
 _PATH = {"path", "file_path", "filepath"}
-_SOURCE = {"src", "source", "source_path", "src_path", "source_file", "from", "from_path"}
+_SOURCE = {
+    "src", "source", "source_path", "src_path", "source_file", "src_file",
+    "old_path", "from", "from_path",
+}
 _DEST = {
     "dest", "dst", "destination", "target", "to", "to_path", "new_path",
     "dest_path", "dst_path", "destination_path", "target_path", "target_file",
@@ -27,7 +30,8 @@ _DEST = {
 
 #: 单文件写工具（action_type 已小写）。applyPatch 是多文件 diff，不做内容命令分析。
 _WRITE_TOOL_EXACT = {
-    "write_file", "file_write", "writefile", "edit", "edit_file",
+    "write_file", "file_write", "writefile", "write_to_file", "create_file", "append_file",
+    "edit", "edit_file",
     "file_edit", "editfile", "searchreplace", "search_replace",
     # 通用 workspace 工具名（ClawPartner/QwenPaw 等宿主常用），语义明确：
     # workspace_write_file 写单个文件，workspace_edit_file 编辑单个文件。
@@ -47,7 +51,10 @@ def file_tool_name(action: dict) -> str:
     """统一网关保留的原工具名和直接调用名，兼容 copyFile、copy_file 等。"""
     name = str(action.get("tool_name") or action.get("action_type") or "").strip().lower()
     compact = name.replace("_", "").replace("-", "")
-    return {"copyfile": "copy_file", "movefile": "move_file", "writefile": "write_file"}.get(compact, name)
+    return {
+        "copyfile": "copy_file", "movefile": "move_file", "writefile": "write_file",
+        "writetofile": "write_to_file", "createfile": "create_file", "appendfile": "append_file",
+    }.get(compact, name)
 
 
 def file_transfer(action: dict[str, str]) -> FileTransfer | None:
@@ -84,7 +91,7 @@ def file_transfer(action: dict[str, str]) -> FileTransfer | None:
 
 def _transfer_args(obj: dict, tool: str, kind: str) -> FileTransfer | None:
     download = "download" in tool or bool(obj.get("url"))
-    sources, destinations, paths = [], [], []
+    sources, destinations, paths, other = [], [], [], []
     for key, value in obj.items():
         if not isinstance(value, str) or not value.strip():
             continue
@@ -98,10 +105,22 @@ def _transfer_args(obj: dict, tool: str, kind: str) -> FileTransfer | None:
             destinations.append(value)
         elif key in _PATH:
             paths.append(value)
+        else:
+            other.append(value)
     if download or (sources and not destinations):
         destinations.extend(paths)
     elif destinations:
         sources.extend(paths)
+    # 旧网关可能只保留 write。缺少一端时不能把自定义字段排除在路径检查之外。
+    transfer_tool = tool in {"copy_file", "move_file"}
+    possible_transfer = (
+        kind == "write" and not is_single_file_tool(tool) and not download
+        and bool(sources or destinations)
+    )
+    if (transfer_tool or possible_transfer) and not (sources and destinations):
+        candidates = tuple(dict.fromkeys(sources + destinations + paths + other))
+        if candidates:
+            return FileTransfer(candidates, candidates, False)
     if not destinations:
         return None
     removes_source = bool(sources) and tool != "copy_file"

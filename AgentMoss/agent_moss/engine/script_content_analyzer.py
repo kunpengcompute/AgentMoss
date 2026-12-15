@@ -1184,7 +1184,7 @@ def scan_script_chain_keywords(
 
 def _is_partial_write(tool: str, detail: str, content: str) -> bool:
     """只判断工具及其参数，不能用正文中的示例判断是否为追加或编辑。"""
-    if not content.strip() or any(key in tool for key in ("edit", "searchreplace", "search_replace")):
+    if not content.strip() or any(key in tool for key in ("append", "edit", "searchreplace", "search_replace")):
         return True
     if re.match(r"^(?:写入文件|写入|编辑文件|编辑)\s*[:：].*?[（(]\s*追加\s*[)）]\s*—", detail):
         return True
@@ -1202,6 +1202,31 @@ def _is_partial_write(tool: str, detail: str, content: str) -> bool:
         str(args.get("mode", "")).lower() == "append" or args.get("append") is True
         or "newString" in args or "new_string" in args
     )
+
+
+def _history_path_keys(path: str, cwd: str) -> set[str]:
+    """沿用 tracker 的路径解析逻辑，写入与失效使用相同的键。"""
+    if not path or path.startswith("~") or "$" in path:
+        return set()
+    if not os.path.isabs(path):
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            return set()
+        path = os.path.join(cwd, path)
+    keys = {os.path.normpath(path)}
+    try:
+        keys.add(str(Path(path).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return keys
+
+
+def _history_write_truncated(entry: dict, detail: str, content: str) -> bool:
+    truncated = entry.get("action_detail_truncated")
+    if truncated is not None:
+        return truncated is True
+    # 旧 QwenPaw 把路径和纯文本拼接后截断。成功解出的结构化正文
+    # （例如 Deep Agents 的 path + JSON）不受这两个长度上限约束。
+    return len(detail) in (2000, 8000) and "\n" in detail and detail.partition("\n")[2] == content
 
 
 def _history_script_contents(
@@ -1222,38 +1247,33 @@ def _history_script_contents(
     for entry in action_history:
         if not isinstance(entry, dict):
             continue
+        base = entry.get("cwd") or cwd
+        transfer = file_transfer(entry)
+        if transfer:
+            # 备份不改变源文件。移动还会删除源；方向未知时两端都是候选目标。
+            changed = transfer.destinations + (transfer.sources if transfer.removes_source else ())
+            for path in changed:
+                if not contents:
+                    break
+                for key in _history_path_keys(path, base):
+                    contents.pop(key, None)
+            continue
         tool = file_tool_name(entry)
-        if not is_file_write_action(tool) or file_transfer(entry):
+        if not is_file_write_action(tool):
             continue
         detail = str(entry.get("action_detail") or "")
         payload = extract_write_payload(tool, detail, require_content=False)
-        if not payload:
-            continue
-        path, content = payload
-        if not path or path.startswith("~") or "$" in path:
-            continue
-        # 旧网关可能只留下 write。追加、精确编辑、空正文都不能恢复完整脚本。
-        partial = _is_partial_write(tool, detail, content)
-        # 新插件显式标记截断。旧版 QwenPaw 在历史/当前动作分别截到
-        # 2000/8000 字符，恰好触顶且未标记的记录无法证明正文完整。
-        truncated = entry.get("action_detail_truncated")
-        incomplete = partial or truncated is True or (truncated is None and len(detail) in (2000, 8000))
-        if not os.path.isabs(path):
-            base = entry.get("cwd") or cwd
-            if not isinstance(base, str) or not base:
+        if payload:
+            path, content = payload
+        else:
+            # QwenPaw 省略空串，空写只剩路径。裸路径只能使旧版本失效。
+            path = detail.strip().strip("'\"")
+            if "\n" in path or path.startswith(("{", "[")):
                 continue
-            path = os.path.join(base, path)
-        if not os.path.isabs(path):
-            continue
-        keys = {os.path.normpath(path)}
-        # tracker 会解析符号链接，原路径与解析后的路径要同步更新。
-        try:
-            keys.add(str(Path(path).resolve()))
-        except OSError:
-            pass
-        for key in keys:
+            content = ""
+        incomplete = _is_partial_write(tool, detail, content) or _history_write_truncated(entry, detail, content)
+        for key in _history_path_keys(path, base):
             if incomplete:
-                # 后一次覆盖不完整，也不能回退到覆盖前的旧正文。
                 contents.pop(key, None)
             else:
                 contents[key] = content
