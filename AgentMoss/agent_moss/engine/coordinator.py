@@ -18,7 +18,6 @@ Brain 规则融入：
 - AGENT_MOSS_DISABLE_LLM=1: 禁用第三层 LLM 分析，只执行前两层静态分析
 """
 
-import asyncio
 import ast
 import logging
 import os

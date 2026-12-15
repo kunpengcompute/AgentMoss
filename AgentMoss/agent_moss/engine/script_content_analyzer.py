@@ -52,7 +52,6 @@ from .types import ScriptNode, ScriptChainAnalysisResult
 
 if TYPE_CHECKING:
     from ..infra.script_diagnostics import ScriptDiagnostics
-    from ..profiles.base import OSProfile
 
 logger = logging.getLogger(__name__)
 
