@@ -166,3 +166,18 @@ def split_path_body(detail: str, *, single_file: bool = False) -> tuple[str, str
     if declared and (single_file or _has_named_body(declared[1])):
         return declared
     return None
+
+
+def native_declared_path(detail: str) -> str | None:
+    """Deep Agents 原生模式的额外路径，仅从首行路径后的具名参数读取。"""
+    if '"_agentmoss_declared_path"' not in detail:
+        return None
+    declared = _split_path_lines(detail)
+    if not declared:
+        return None
+    try:
+        args = json.loads(declared[1])
+    except (ValueError, RecursionError):
+        return None
+    path = args.get("_agentmoss_declared_path") if isinstance(args, dict) else None
+    return path if isinstance(path, str) and path else None

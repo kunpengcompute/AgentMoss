@@ -28,7 +28,7 @@ from ..infra.rules_mode import is_builtin_only, is_hot_reload_enabled
 from ..infra.paths import asset_dir, resolve_runtime_product_path
 from ..rules_loader import load_heuristic_rules
 from .types import HeuristicResult
-from .file_tool_paths import file_tool_name, file_transfer
+from .file_tool_paths import file_tool_name, file_transfer, native_declared_path
 
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
@@ -625,6 +625,24 @@ class SensitivePathChecker:
         return HeuristicResult(hit=False)
 
     def check(
+        self, a_next: dict[str, str], *, strip_heredocs: bool = False,
+        cwd: str = "",
+    ) -> HeuristicResult:
+        # 原生软链接的声明路径和实际路径单独判定，防止其中一个路径的
+        # 工作区豁免影响另一个路径。普通文档正文不作为路径扫描。
+        kind = a_next.get("action_type", "").lower()
+        if kind in {"read", "write", "edit"} and file_tool_name(a_next) == kind:
+            alias = native_declared_path(a_next.get("action_detail", ""))
+            if alias:
+                result = self._check_paths(
+                    {"action_type": kind, "action_detail": json.dumps({"path": alias}, ensure_ascii=False)},
+                    cwd=cwd,
+                )
+                if result.hit:
+                    return result
+        return self._check_paths(a_next, strip_heredocs=strip_heredocs, cwd=cwd)
+
+    def _check_paths(
         self, a_next: dict[str, str], *, strip_heredocs: bool = False,
         cwd: str = "",
     ) -> HeuristicResult:

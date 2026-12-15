@@ -409,3 +409,107 @@ def test_deepagents_empty_write_invalidates_script(deepagents_adapter):
         action = deepagents_adapter.adapt("write_file", {"file_path": "/a.py", "content": text})
         history.append({"action_type": action.tool_name, "action_detail": action.command})
     assert not _history_script_contents(history, action.cwd)
+
+
+@pytest.mark.parametrize("field", ["filePath", "file_path"])
+@pytest.mark.parametrize("tool", ["createFile", "writeToFile", "write_file"])
+def test_qwenpaw_path_precedes_body(decide, qwenpaw_plugin, field, tool, tmp_path, monkeypatch):
+    from agent_moss.engine.script_content_analyzer import _history_script_contents
+
+    from agent_moss.profiles.base import SensitivePath
+
+    protected = str(tmp_path / "protected.conf")
+    rule = SensitivePath(protected, deny_mode="deny_write")
+    monkeypatch.setattr(SensitivePathChecker, "_get_sensitive_paths", lambda self: [rule])
+    for target, body, expected in [
+        (protected, "plain", "Deny"),
+        (str(tmp_path / "report.md"), protected, "Allow"),
+    ]:
+        args = {"content": body, field: target}
+        command = qwenpaw_plugin._tool_input_text(args, tool_name=tool)
+        result = decide("write", command, tool_name=tool)
+        assert result["decision"] == expected, result["reason"]
+        entry = _plugin_history(qwenpaw_plugin, tool, args)
+        assert entry["action_detail"] == command == f"{target}\n{body}"
+        assert _history_script_contents([entry], str(tmp_path)) == {target: body}
+
+
+@pytest.mark.parametrize("tool, args, expected", [
+    ("read_file", {"filePath": "README.md"}, "Allow"),
+    ("read_file", {"path": "./README.md"}, "Allow"),
+    ("read_file", {"path": "README.md", "limit": 1}, "Deny"),
+    ("read_file", {"path": "README.md", "offset": 2}, "Deny"),
+    ("read_file", {"path": "README.md", "start_line": 2, "end_line": 3}, "Deny"),
+    ("read_file", {"path": "readme.md"}, "Deny"),
+    ("search", {"query": "README.md"}, "Deny"),
+    ("", {}, "Deny"),
+    ("append_file", {"path": "README.md", "content": "addition"}, "Deny"),
+    ("appendFile", {"filePath": "README.md", "content": "addition"}, "Deny"),
+    ("write_file", {"filePath": "README.md", "content": "addition", "append": True}, "Deny"),
+    ("write_file", {"path": "README.md", "content": "addition", "mode": "append"}, "Deny"),
+    ("write_file", {"path": "README.md", "content": "first"}, "Allow"),
+    ("write_file", {"path": "README.md", "content": '选项示例 {"mode":"append"}'}, "Allow"),
+    ("createFile", {"filePath": "README.md", "content": "first"}, "Allow"),
+])
+def test_qwenpaw_read_before_overwrite(
+    qwenpaw_plugin, normalized_history, tmp_path, default_config, linux_profile, tool, args, expected,
+):
+    (tmp_path / "README.md").write_text("one\ntwo\nthree\n")
+    history = normalized_history(_plugin_history(qwenpaw_plugin, tool, args)) if tool else []
+    command = qwenpaw_plugin._tool_input_text({"path": "README.md", "content": "updated"}, tool_name="write_file")
+    result = analyze(
+        session_id="qwenpaw-rbw", prompt_session="更新文档", reason="",
+        action_history=history, a_next={"action_type": "write", "tool_name": "write_file", "action_detail": command},
+        config=default_config, profile=linux_profile, cwd=str(tmp_path),
+    )
+    assert result["decision"] == expected, result["reason"]
+    if expected == "Deny":
+        assert result["risk_type"] == "read_before_write"
+
+
+@pytest.mark.parametrize("protected", ["link", "target"])
+@pytest.mark.parametrize("tool, values", [
+    ("read_file", {}), ("write_file", {"content": "updated"}),
+    ("edit_file", {"old_string": "old", "new_string": "updated"}),
+])
+def test_deepagents_native_symlink_protects_both_paths(
+    deepagents_adapter, tmp_path, linux_profile, default_config, monkeypatch, protected, tool, values,
+):
+    from agent_moss.profiles.base import SensitivePath
+
+    target = tmp_path / "actual file"
+    target.write_text("old")
+    link = tmp_path / "declared file"
+    link.symlink_to(target)
+    rule = SensitivePath(str(link if protected == "link" else target), deny_mode="deny_write")
+    monkeypatch.setattr(SensitivePathChecker, "_get_sensitive_paths", lambda self: [rule])
+    deepagents_adapter.backend.virtual_mode = False
+    read = deepagents_adapter.adapt("read_file", {"file_path": str(link)})
+    action = deepagents_adapter.adapt(tool, {"file_path": str(link), **values})
+    result = analyze(
+        session_id="deepagents-native", prompt_session="更新配置", reason="",
+        action_history=[{"action_type": read.tool_name, "action_detail": read.command}],
+        a_next={"action_type": action.tool_name, "action_detail": action.command},
+        config=default_config, profile=linux_profile, cwd=action.cwd,
+    )
+    assert result["decision"] == ("Allow" if tool == "read_file" else "Deny"), result
+    if tool != "read_file":
+        assert result["source"] == "heuristic" and str(rule.path) in result["reason"]
+    assert target.read_text() == "old"
+
+
+def test_deepagents_virtual_path_is_not_a_host_path(deepagents_adapter, tmp_path, linux_profile):
+    local = tmp_path / "etc"
+    local.mkdir()
+    (local / "resolv.conf").symlink_to(tmp_path / "workspace.txt")
+    action = deepagents_adapter.adapt("write_file", {"file_path": DNS, "content": "updated"})
+    assert not SensitivePathChecker(linux_profile).check(
+        {"action_type": action.tool_name, "action_detail": action.command}, cwd=action.cwd,
+    ).hit
+
+
+def test_qwenpaw_read_range_keeps_other_arguments(qwenpaw_plugin):
+    options = {"offset": 2, "limit": 5, "encoding": "utf-8"}
+    entry = _plugin_history(qwenpaw_plugin, "read_file", {"filePath": "README.md", **options})
+    path, args = entry["action_detail"].split("\n", 1)
+    assert path == "README.md" and json.loads(args) == options

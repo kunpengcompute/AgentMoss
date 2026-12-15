@@ -110,7 +110,7 @@ class Normalizer:
                 truncated = getattr(entry, "action_detail_truncated", None)
             mapped, _ = resolve_action_type(raw)
             fields = {"action_type": mapped}
-            if mapped == "write" and raw != mapped:
+            if mapped in ("read", "write") and raw != mapped:
                 fields["tool_name"] = raw
             if truncated is not None:
                 fields["action_detail_truncated"] = truncated

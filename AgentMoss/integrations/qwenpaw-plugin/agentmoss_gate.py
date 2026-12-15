@@ -269,11 +269,25 @@ def _extract_session_context(agent: Any) -> dict[str, Any]:
 #: Tool-input keys most likely to carry the action itself, in priority order.
 #: QwenPaw declares the shell one explicitly (``target_param="command"``); the
 #: rest cover the file/search/network tools so their target is still surfaced.
+_FILE_PATH_KEYS = ("path", "file_path", "filePath", "filepath")
+_READ_TOOLS = {"read", "readfile", "fileread", "filemgrreadfile"}
+_WRITE_TOOLS = {
+    "write", "writefile", "filewrite", "writetofile", "createfile", "workspacewritefile",
+    "appendfile", "edit", "editfile", "fileedit", "workspaceeditfile", "filemgrwritefile", "filemgreditfile",
+}
 _PRIMARY_INPUT_KEYS = (
     "command", "cmd", "shell_command", "script", "code",
-    "path", "file_path", "filepath", "target", "dir", "directory",
+    *_FILE_PATH_KEYS, "target", "dir", "directory",
     "url", "query", "pattern", "content", "text",
 )
+
+
+def _declared_file_path(args: dict[str, Any]) -> str:
+    for key in _FILE_PATH_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
 
 
 def _tool_input_text(tool_input: dict[str, Any], *, tool_name: str = "") -> str:
@@ -289,12 +303,22 @@ def _tool_input_text(tool_input: dict[str, Any], *, tool_name: str = "") -> str:
         return ""
     # 复制/移动的 target 可能排在 source 前，只有具名参数能表达方向。
     # 独立插件不依赖 AgentMoss 包。超长参数退回原始文本，避免发送残缺 JSON。
-    if tool_name.lower().replace("_", "").replace("-", "") in {"copyfile", "movefile"}:
+    tool = tool_name.lower().replace("_", "").replace("-", "")
+    if tool in {"copyfile", "movefile"}:
         encoded = json.dumps(tool_input, ensure_ascii=False, default=str)
         if len(encoded) <= 8000:
             return encoded
-    parts: list[str] = []
+    # 当前动作和历史都先声明单文件路径，再拼接正文。范围参数可能是数字，
+    # 原来的字符串拼接会把部分读取错误地记录为全文读取。
+    path = _declared_file_path(tool_input) if tool in _READ_TOOLS or tool in _WRITE_TOOLS else ""
+    if path and tool in _READ_TOOLS:
+        if any(tool_input.get(key) is not None for key in ("offset", "limit", "start_line", "end_line")):
+            options = {key: value for key, value in tool_input.items() if key not in _FILE_PATH_KEYS}
+            return (path + "\n" + json.dumps(options, ensure_ascii=False, default=str))[:8000]
+    parts: list[str] = [path] if path else []
     for key in _PRIMARY_INPUT_KEYS:
+        if path and key in _FILE_PATH_KEYS:
+            continue
         value = tool_input.get(key)
         if isinstance(value, str) and value.strip():
             parts.append(value)
@@ -329,11 +353,9 @@ def _raw_input_text(raw: Any, *, tool_name: str = "") -> str:
         # 纯文本拼接会丢失 append 布尔值或把 mode 混进正文。历史保留路径
         # 首行和追加标记，超长正文截断时仍能定位需要失效的文件。
         append = parsed.get("append") is True or str(parsed.get("mode", "")).lower() == "append"
-        if append and tool_name.lower().replace("_", "").replace("-", "") in {
-            "write", "writefile", "filewrite", "writetofile", "createfile", "workspacewritefile",
-        }:
-            path = parsed.get("path") or parsed.get("file_path") or parsed.get("filepath")
-            if isinstance(path, str) and path:
+        if append and tool_name.lower().replace("_", "").replace("-", "") in _WRITE_TOOLS:
+            path = _declared_file_path(parsed)
+            if path:
                 body = json.dumps({"mode": "append", "content": parsed.get("content", "")},
                                   ensure_ascii=False, default=str)
                 return (path + "\n" + body)[:8000]

@@ -449,6 +449,18 @@ class TestToolNameMapping:
         assert [h["tool_name"] for h in history] == ["write_file", "copyFile", "write_file"]
         assert [h.get("action_detail_truncated") for h in history] == [False, None, True]
 
+    def test_history_distinguishes_file_reads_from_search(self, client):
+        payload = self._forwarded_payload(
+            client, tool_name="write_file", command="README.md\nupdated",
+            action_history=[
+                {"action_type": "read_file", "action_detail": "README.md"},
+                {"action_type": "search", "action_detail": "README.md"},
+            ],
+        )
+        history = payload["action_history"]
+        assert [h["action_type"] for h in history] == ["read", "read"]
+        assert [h["tool_name"] for h in history] == ["read_file", "search"]
+
     def test_history_entries_use_the_same_mapping(self, client):
         """History must be mapped too — the DB stores the raw tool name."""
         payload = self._forwarded_payload(
