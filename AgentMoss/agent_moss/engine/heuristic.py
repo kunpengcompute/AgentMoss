@@ -28,7 +28,7 @@ from ..infra.rules_mode import is_builtin_only, is_hot_reload_enabled
 from ..infra.paths import asset_dir, resolve_runtime_product_path
 from ..rules_loader import load_heuristic_rules
 from .types import HeuristicResult
-from .file_tool_paths import file_tool_name, file_transfer, native_declared_path
+from .file_tool_paths import file_tool_name, file_transfer, native_file_paths
 
 # _is_write_operation 留在 logic_rules.py 作为单一事实源（read_before_write 也用），
 # 此处复用避免读写判定逻辑漂移。
@@ -632,19 +632,18 @@ class SensitivePathChecker:
         # 工作区豁免影响另一个路径。普通文档正文不作为路径扫描。
         kind = a_next.get("action_type", "").lower()
         if kind in {"read", "write", "edit"} and file_tool_name(a_next) == kind:
-            alias = native_declared_path(a_next.get("action_detail", ""))
-            if alias:
-                result = self._check_paths(
-                    {"action_type": kind, "action_detail": json.dumps({"path": alias}, ensure_ascii=False)},
-                    cwd=cwd,
-                )
-                if result.hit:
-                    return result
+            paths = native_file_paths(a_next.get("action_detail", ""), kind)
+            if paths:
+                for path in paths:
+                    result = self._check_paths(a_next, cwd=cwd, native_path=path)
+                    if result.hit:
+                        return result
+                return HeuristicResult(hit=False)
         return self._check_paths(a_next, strip_heredocs=strip_heredocs, cwd=cwd)
 
     def _check_paths(
         self, a_next: dict[str, str], *, strip_heredocs: bool = False,
-        cwd: str = "",
+        cwd: str = "", native_path: str | None = None,
     ) -> HeuristicResult:
         action_type = a_next.get("action_type", "").lower()
         action_detail_raw = a_next.get("action_detail", "")
@@ -656,14 +655,19 @@ class SensitivePathChecker:
             return HeuristicResult(hit=False)
 
         # 网关按名称推断的 read 也可能有写目标（例如下载到本地）。
-        transfer = file_transfer(a_next)
-        is_write_op = bool(transfer) or _is_write_operation(
-            action_type, action_detail, self._profile.write_keywords, self._profile,
-        )
+        if native_path is not None:
+            # 路径中的 editor 等目录名不是写入命令。
+            transfer = None
+            is_write_op = action_type in {"write", "edit"}
+        else:
+            transfer = file_transfer(a_next)
+            is_write_op = bool(transfer) or _is_write_operation(
+                action_type, action_detail, self._profile.write_keywords, self._profile,
+            )
 
         # ssh-keygen 生成模式豁免：-t <type> 生成新私钥时 -f 是写目标（输出），
         # 不读取任何已有私钥内容，不应命中 deny_both 的「读私钥」拦截（误报卡死初始化）。
-        is_keygen_generate = _is_ssh_keygen_generate(action_detail)
+        is_keygen_generate = native_path is None and _is_ssh_keygen_generate(action_detail)
 
         # NEW-FP-I: echo/printf 引号内参数是字面量（打印文本），其中的敏感路径
         # （echo "/etc/passwd"）不应被当真实路径访问。对首词 echo/printf 的段剥掉
@@ -681,24 +685,27 @@ class SensitivePathChecker:
         # 正文里的 `.env`、`/etc/passwd` 是写入内容（数据），不是本次访问；
         # 目标路径本身敏感时仍按原规则拦（2026-12 客户误报：审计 CSV 正文
         # 引用 `.env` 被当凭据访问）。
-        write_target: str | None = None
+        single_target = native_path
         tool = file_tool_name(a_next)
         multi_file_tool = tool in {"copy_file", "move_file"}
-        if not transfer and not multi_file_tool and is_write_op and is_file_write_action(action_type):
+        if (
+            single_target is None and not transfer and not multi_file_tool
+            and is_write_op and is_file_write_action(action_type)
+        ):
             payload = extract_write_payload(tool, action_detail_raw, require_content=False)
             if payload is not None:
-                write_target = payload[0]
+                single_target = payload[0]
             else:
                 # 兼容不携带正文的裸路径和 "write <path>"。其它格式保留原文扫描。
                 bare = re.fullmatch(r"""(?:write\s+)?([^\s"'{};|&<>]+)""", action_detail_raw.strip())
                 if bare:
-                    write_target = bare.group(1)
+                    single_target = bare.group(1)
         if transfer:
             sources = [_resolve_tool_path(p, cwd, self._profile.os_type) for p in transfer.sources]
             destinations = [_resolve_tool_path(p, cwd, self._profile.os_type) for p in transfer.destinations]
             scan_raw = "\n".join(sources + destinations)
-        elif write_target is not None:
-            scan_raw = _resolve_tool_path(write_target, cwd, self._profile.os_type)
+        elif single_target is not None:
+            scan_raw = _resolve_tool_path(single_target, cwd, self._profile.os_type)
         else:
             scan_raw = strip_shell_heredocs_only(action_detail_raw) if strip_heredocs else action_detail_raw
         scan_source = scan_raw.lower()
@@ -742,7 +749,7 @@ class SensitivePathChecker:
             if transfer.removes_source:
                 roles_write.extend(roles_read)
             roles_unknown, roles_meta = [], []
-        elif write_target is not None:
+        elif single_target is not None:
             roles_read, roles_write, roles_unknown, roles_meta = [], [], [], []
         else:
             roles_read, roles_write, roles_unknown, roles_meta = _classify_shell_path_roles(
@@ -876,7 +883,7 @@ class SensitivePathChecker:
                     # other 位有写权限（777/666/707/1777）→ 权限敞开，仍拦截。
                     # 注意：仅对 deny_both（凭据文件）生效，不适用于 deny_write（系统文件）
                     # 的 chmod 改权限——后者仍按原有 deny_write 逻辑拦截。
-                    if _is_chmod_tightening(action_detail):
+                    if native_path is None and _is_chmod_tightening(action_detail):
                         continue
                     return HeuristicResult(
                         hit=True,

@@ -168,8 +168,8 @@ def split_path_body(detail: str, *, single_file: bool = False) -> tuple[str, str
     return None
 
 
-def native_declared_path(detail: str) -> str | None:
-    """Deep Agents 原生模式的额外路径，仅从首行路径后的具名参数读取。"""
+def native_file_paths(detail: str, kind: str) -> tuple[str, str] | None:
+    """Deep Agents 本地原生工具以首行传实际路径，JSON 内另带声明路径。"""
     if '"_agentmoss_declared_path"' not in detail:
         return None
     declared = _split_path_lines(detail)
@@ -179,5 +179,15 @@ def native_declared_path(detail: str) -> str | None:
         args = json.loads(declared[1])
     except (ValueError, RecursionError):
         return None
-    path = args.get("_agentmoss_declared_path") if isinstance(args, dict) else None
-    return path if isinstance(path, str) and path else None
+    if not isinstance(args, dict):
+        return None
+    alias = args.get("_agentmoss_declared_path")
+    if not isinstance(alias, str) or not alias:
+        return None
+    # 适配器在本机解析出两个绝对路径。命令片段不能当成单文件参数。
+    if not all(re.match(r"^(?:/|[A-Za-z]:[\\/]|\\\\)", path) for path in (alias, declared[0])):
+        return None
+    # 只对原生读取的已知参数使用明确读语义，不能豁免带写目标的推断型 read。
+    if kind == "read" and args.keys() - {"_agentmoss_declared_path", "offset", "limit"}:
+        return None
+    return alias, declared[0]

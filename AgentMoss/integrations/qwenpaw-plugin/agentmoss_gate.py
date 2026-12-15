@@ -137,7 +137,13 @@ def _msg_text(msg: Any) -> str:
     return str(content)
 
 
-def _msg_tool_calls(msg: Any) -> list[dict[str, Any]]:
+def _block_field(block: Any, key: str) -> Any:
+    return block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+
+
+def _msg_tool_calls(
+    msg: Any, pending: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """真实工具调用块（ToolCallBlock）→ [{action_type, action_detail}]。
 
     历史动作必须取自 ToolCallBlock（``name`` + ``input``），**不能**用
@@ -149,14 +155,22 @@ def _msg_tool_calls(msg: Any) -> list[dict[str, Any]]:
         return []
     calls: list[dict[str, Any]] = []
     for block in content:
-        if _block_type(block) != "tool_call":
+        kind = _block_type(block)
+        if kind not in ("tool_call", "tool_result"):
             continue
-        if isinstance(block, dict):
-            name = str(block.get("name") or "")
-            raw = block.get("input") or ""
-        else:
-            name = str(getattr(block, "name", "") or "")
-            raw = getattr(block, "input", "") or ""
+        if kind == "tool_result":
+            # 只按调用 ID 关联明确失败的结果，不根据文件正文猜测成功与否。
+            key = str(_block_field(block, "tool_call_id") or _block_field(block, "id") or "")
+            previous = pending.pop(key, None) if pending is not None and key else None
+            if previous is not None and (
+                _block_field(block, "is_error") is True
+                or _block_field(block, "success") is False
+                or _block_field(block, "status") in ("error", "failed")
+            ):
+                previous["is_error"] = True
+            continue
+        name = str(_block_field(block, "name") or "")
+        raw = _block_field(block, "input") or ""
         if not name:
             continue
         # Unescape the raw JSON input — a JSON-escaped Windows path would
@@ -166,6 +180,9 @@ def _msg_tool_calls(msg: Any) -> list[dict[str, Any]]:
         # 只有触及历史长度上限时，才需要区分完整正文和截断片段。
         if len(detail) >= 2000:
             call["action_detail_truncated"] = len(detail) > 2000
+        call_id = _block_field(block, "id")
+        if pending is not None and call_id:
+            pending[str(call_id)] = call
         calls.append(call)
     return calls
 
@@ -222,10 +239,11 @@ def _extract_session_context(agent: Any) -> dict[str, Any]:
     last_user_index = -1
     reason = ""
 
+    pending: dict[str, dict[str, Any]] = {}
     for msg in context:
         role = _role_of(msg)
         text = _msg_text(msg).strip()
-        calls = _msg_tool_calls(msg)
+        calls = _msg_tool_calls(msg, pending)
 
         if role == "user" and text:
             turns.append({"text": text, "actions": []})

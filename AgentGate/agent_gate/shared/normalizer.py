@@ -102,18 +102,18 @@ class Normalizer:
 
         def _history_fields(entry) -> dict:
             """保留历史文件工具名与截断状态，不能将复制参数或片段当成完整写入。"""
-            if isinstance(entry, dict):
-                raw = str(entry.get("action_type") or "")
-                truncated = entry.get("action_detail_truncated")
-            else:
-                raw = entry.action_type
-                truncated = getattr(entry, "action_detail_truncated", None)
+            values = entry if isinstance(entry, dict) else vars(entry)
+            raw = str(values.get("action_type") or "")
             mapped, _ = resolve_action_type(raw)
             fields = {"action_type": mapped}
             if mapped in ("read", "write") and raw != mapped:
                 fields["tool_name"] = raw
-            if truncated is not None:
-                fields["action_detail_truncated"] = truncated
+            if mapped == "read" and input_data.agent_type in {"deepagents", "qwenpaw"}:
+                fields["agent_type"] = input_data.agent_type
+            # 下游不能把明确失败的文件读取登记为已读。
+            for key in ("action_detail_truncated", "is_error", "success", "status"):
+                if values.get(key) is not None:
+                    fields[key] = values[key]
             return fields
 
         # Convert to dicts — and map the action_type through the SAME rules as
@@ -147,6 +147,15 @@ class Normalizer:
             }
             for h in action_history
         ]
+
+        # Deep Agents 快照中的状态与调用按同一顺序生成。只关联等长的请求历史，
+        # 避免把插件状态套到数据库补齐的记录上。
+        statuses = input_data.metadata.get("history_statuses")
+        if (input_data.agent_type == "deepagents" and input_data.action_history is not None
+                and isinstance(statuses, list) and len(statuses) == len(action_history_list)):
+            for item, status in zip(action_history_list, statuses):
+                if isinstance(status, dict) and status.get("status") in ("denied", "executed_error"):
+                    item["is_error"] = True
 
         # Current action as a_next
         # called_at：当前动作的发生时刻。AgentMoss 的 L2 授权规则用它和历史里

@@ -307,9 +307,9 @@ def normalized_history(monkeypatch, tmp_path):
     from agent_gate.shared.server.models import AgentGateInput, SystemContext
     from agent_moss.server.models import AnalyzeRequest
 
-    def normalize(*items):
+    def normalize(*items, agent_type="qwenpaw", metadata=None):
         request = AgentGateInput(
-            agent_type="qwenpaw", instance_id="test", session_id="script-history",
+            agent_type=agent_type, metadata=metadata or {}, instance_id="test", session_id="script-history",
             tool_name="bash", command="python3 a.py", cwd=str(tmp_path), action_history=list(items),
         )
         data = asyncio.run(Normalizer().normalize(request, SystemContext()))
@@ -467,19 +467,21 @@ def test_qwenpaw_read_before_overwrite(
         assert result["risk_type"] == "read_before_write"
 
 
+@pytest.mark.parametrize("directory", ["reports", "editor"])
 @pytest.mark.parametrize("protected", ["link", "target"])
 @pytest.mark.parametrize("tool, values", [
     ("read_file", {}), ("write_file", {"content": "updated"}),
     ("edit_file", {"old_string": "old", "new_string": "updated"}),
 ])
 def test_deepagents_native_symlink_protects_both_paths(
-    deepagents_adapter, tmp_path, linux_profile, default_config, monkeypatch, protected, tool, values,
+    deepagents_adapter, tmp_path, linux_profile, default_config, monkeypatch, protected, tool, values, directory,
 ):
     from agent_moss.profiles.base import SensitivePath
 
     target = tmp_path / "actual file"
     target.write_text("old")
-    link = tmp_path / "declared file"
+    link = tmp_path / directory / "declared file"
+    link.parent.mkdir()
     link.symlink_to(target)
     rule = SensitivePath(str(link if protected == "link" else target), deny_mode="deny_write")
     monkeypatch.setattr(SensitivePathChecker, "_get_sensitive_paths", lambda self: [rule])
@@ -513,3 +515,109 @@ def test_qwenpaw_read_range_keeps_other_arguments(qwenpaw_plugin):
     entry = _plugin_history(qwenpaw_plugin, "read_file", {"filePath": "README.md", **options})
     path, args = entry["action_detail"].split("\n", 1)
     assert path == "README.md" and json.loads(args) == options
+
+
+@pytest.fixture
+def overwrite_existing(tmp_path, default_config, linux_profile):
+    target = tmp_path / "docs" / "README.md"
+    target.parent.mkdir()
+    original = "line\n" * 142
+    target.write_text(original)
+
+    def check(history, expected):
+        result = analyze(
+            session_id="file-read-coverage", prompt_session="更新文档", reason="",
+            action_history=history, cwd=str(tmp_path), config=default_config, profile=linux_profile,
+            a_next={"action_type": "write", "tool_name": "write_file",
+                    "action_detail": "docs/README.md\nupdated"},
+        )
+        assert result["decision"] == expected, result["reason"]
+        if expected == "Deny":
+            assert result["risk_type"] == "read_before_write"
+        assert target.read_text() == original
+    return check
+
+
+@pytest.mark.parametrize("path, options, expected", [
+    ("docs", {}, "Deny"),
+    ("docs", {"limit": 300}, "Deny"),
+    ("docs/README.md/child", {}, "Deny"),
+    ("docs/README.md", {}, "Allow"),
+    ("./docs/README.md", {"start_line": 1}, "Allow"),
+    ("docs/README.md", {"start_line": 1, "end_line": 1}, "Deny"),
+    ("docs/README.md", {"start_line": 2}, "Deny"),
+    ("docs/README.md", {"start_line": 1, "limit": 1}, "Deny"),
+    ("docs/README.md", {"start_line": 1, "end_line": 142}, "Allow"),
+])
+def test_qwenpaw_exact_file_coverage(
+    path, options, expected, overwrite_existing, normalized_history, qwenpaw_plugin,
+):
+    read = _plugin_history(qwenpaw_plugin, "read_file", {"path": path, **options})
+    overwrite_existing(normalized_history(read), expected)
+
+
+@pytest.mark.parametrize("failure", [{"is_error": True}, {"status": "failed"}, {"success": False}])
+def test_failed_read_does_not_authorize_overwrite(failure, overwrite_existing, normalized_history):
+    entry = {"action_type": "read_file", "action_detail": "docs/README.md", **failure}
+    overwrite_existing(normalized_history(entry), "Deny")
+
+
+def test_legacy_cat_read_on_existing_file(tmp_path, overwrite_existing):
+    path = tmp_path / "docs" / "README.md"
+    overwrite_existing([{"action_type": "read", "action_detail": f"cat {path}"}], "Allow")
+
+
+@pytest.mark.parametrize("offset, limit, expected", [
+    (0, 300, "Allow"), (0, 142, "Allow"), (0, 141, "Deny"), (0, 1, "Deny"), (1, 300, "Deny"),
+])
+def test_deepagents_read_coverage(deepagents_adapter, overwrite_existing, offset, limit, expected):
+    action = deepagents_adapter.adapt("read_file", {
+        "file_path": "/docs/README.md", "offset": offset, "limit": limit,
+    })
+    overwrite_existing([{"action_type": action.tool_name, "action_detail": action.command}], expected)
+
+
+def test_deepagents_failed_read_status(deepagents_adapter, normalized_history, overwrite_existing):
+    action = deepagents_adapter.adapt("read_file", {"file_path": "/docs/README.md"})
+    history = normalized_history(
+        {"action_type": action.tool_name, "action_detail": action.command},
+        agent_type="deepagents", metadata={"history_statuses": [{"status": "executed_error"}]},
+    )
+    overwrite_existing(history, "Deny")
+
+
+def test_qwenpaw_failed_read_matches_call_id(qwenpaw_plugin, normalized_history, overwrite_existing):
+    from types import SimpleNamespace
+
+    messages = [
+        SimpleNamespace(role="user", content="读取文件"),
+        SimpleNamespace(role="assistant", content=[
+            {"type": "tool_call", "id": "a", "name": "read_file", "input": {"path": "docs/README.md"}},
+            {"type": "tool_call", "id": "b", "name": "read_file", "input": {"path": "other.md"}},
+        ]),
+        SimpleNamespace(role="tool", content=[
+            {"type": "tool_result", "tool_call_id": "b", "is_error": False},
+            SimpleNamespace(type="tool_result", id="a", is_error=True),
+        ]),
+    ]
+    agent = SimpleNamespace(state=SimpleNamespace(context=messages))
+    history = normalized_history(*qwenpaw_plugin._extract_session_context(agent)["action_history"])
+    assert history[0]["is_error"] and not history[1].get("is_error")
+    overwrite_existing(history, "Deny")
+
+
+def test_legacy_truncated_cat_is_partial(tmp_path, overwrite_existing):
+    path = tmp_path / "docs" / "README.md"
+    overwrite_existing([{"action_type": "read", "action_detail": f"cat {path} | head -n 1"}], "Deny")
+
+
+@pytest.mark.parametrize("agent, expected", [("deepagents", "Deny"), ("qwenpaw", "Allow")])
+def test_gateway_preserves_offset_convention(agent, expected, normalized_history, overwrite_existing):
+    detail = 'docs/README.md\n{"offset": 1, "limit": 300}'
+    history = normalized_history({"action_type": "read", "action_detail": detail}, agent_type=agent)
+    overwrite_existing(history, expected)
+
+
+def test_native_marker_does_not_hide_shell_write(decide):
+    detail = 'touch /etc/resolv.conf\n{"_agentmoss_declared_path": "/tmp/alias"}'
+    assert decide("read", detail)["decision"] == "Deny"
