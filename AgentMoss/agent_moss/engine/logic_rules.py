@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 from ..rules_loader import (
     load_heuristic_rules, load_inline, load_l2, load_logic_rules, load_platform_traits,
 )
+from .file_tool_paths import file_tool_name, file_transfer, is_single_file_tool, split_path_body
 from .types import LogicRuleResult
 
 # ── 间接文件访问检测的词表：单一事实源 rules/logic_rules.json ────────────────
@@ -958,25 +959,17 @@ def _intent_categories(text: str) -> set[str]:
     return out
 
 
-def _declared_write_paths(action_detail_raw: str, profile: "OSProfile") -> list[str]:
+def _declared_write_paths(action_detail_raw: str, profile: "OSProfile", tool: str = "") -> list[str]:
     """单文件写工具：只返回工具声明的那一个写目标路径。
 
-    优先级：deepagents/clawpartner 的「首行路径 + JSON 参数」格式 >
+    优先级：QwenPaw / Deep Agents 的「首行路径 + 正文」格式 >
     OpenDesk 文本格式（`写入文件: <path>`）> JSON 参数键
     （file_path/filePath/path）> 第一个可提取路径（裸路径 / `write /path`）。
     content 正文里出现的其他路径一律不返回。
     """
-    # ClawPartner/deepagents 插件：`'/path/文件'`（shlex.quote，中文路径带引号）
-    # 换行后跟 {"content": ...} / {"old_string": ...}。正文里的 /etc/crontab
-    # 等路径不是写目标，必须先取首行声明路径，否则 RBW 会拿正文路径当目标
-    # （2026-12 实测：edit 自己写的文件被 RBW 判未读）。
-    m = re.match(
-        r"^\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([^\s\n]+))\s*\n\s*\{",
-        action_detail_raw,
-    )
-    if m:
-        declared = next(g for g in m.groups() if g)
-        return [declared]
+    declared = split_path_body(action_detail_raw, single_file=is_single_file_tool(tool))
+    if declared:
+        return [declared[0]]
     m = _DECLARED_WRITE_PATH_RE.search(action_detail_raw)
     if m:
         return [m.group(1)]
@@ -1275,8 +1268,62 @@ def _parse_head_tail_limit(seg: str) -> int | None:
     return int(m.group(1)) if m else 10
 
 
+def _declared_read(detail: str) -> tuple[list[str], dict] | None:
+    """单文件读取的路径与范围。支持裸路径、JSON 参数和首行路径加 JSON。"""
+    head, sep, body = detail.partition("\n")
+    args = {}
+    structured = detail.startswith("{")
+    if structured or sep:
+        try:
+            args = json.loads(detail if structured else body)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(args, dict):
+            return None
+    if structured:
+        path = args.get("path") or args.get("file_path") or args.get("filePath") or args.get("filepath")
+        if not isinstance(path, str):
+            return None
+    else:
+        path = re.sub(r"^read\s+", "", head.strip(), flags=re.IGNORECASE).strip("'\"")
+    if not path or path.endswith(("/", "\\")) or os.path.basename(path) in (".", ".."):
+        return [], args
+    return [path], args
+
+
+def _history_is_append(tool: str, detail: str) -> bool:
+    """网关将 append_file 映射为 write，追加片段不能证明已掌握整个文件。"""
+    if "append" in tool:
+        return True
+    text = detail.strip()
+    if not text.startswith("{"):
+        head, sep, body = text.partition("\n")
+        if _APPEND_MODE_RE.search(head.partition("—")[0]):
+            return True
+        if not sep or not body.lstrip().startswith("{"):
+            return False
+        text = body
+    try:
+        args = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(args, dict) and (
+        args.get("append") is True or str(args.get("mode", "")).lower() == "append"
+    )
+
+
+
+def _history_action_failed(action: dict) -> bool:
+    """仅使用明确的失败标记，避免把文件正文中的错误示例当成读取失败。"""
+    return (
+        action.get("is_error") is True or action.get("success") is False
+        or str(action.get("status", "")).lower() in {"error", "failed", "denied", "executed_error"}
+    )
+
+
 def _history_read_coverage(
-    hist_name: str, hist_detail_raw: str, read_keywords, profile: "OSProfile"
+    hist_name: str, hist_detail_raw: str, read_keywords, profile: "OSProfile", *,
+    tool: str = "", agent_type: str = "",
 ) -> tuple[set[str], dict[str, int | None]]:
     """历史动作的读覆盖度：返回 (全文读路径集合, 部分读路径→已读到第几行|None)。
 
@@ -1310,8 +1357,14 @@ def _history_read_coverage(
     if any(kw in hist_name for kw in profile.write_keywords):
         return full, partial
 
-    # 2) shell 命令
-    if hist_name in ("bash", "executebash", "terminal-executebash"):
+    # 2) 旧版 read 也会传入 cat /path 等命令文本，沿用 shell 的分段和截断判断。
+    legacy_command = False
+    if hist_name == "read" and tool in ("", "read"):
+        parts = hist_detail_raw.strip().split(None, 1)
+        legacy_command = (
+            len(parts) == 2 and parts[0].lower() in _SHELL_FULL_READ_CMDS + _SHELL_PARTIAL_READ_CMDS + ("sed",)
+        )
+    if legacy_command or hist_name in ("bash", "executebash", "terminal-executebash"):
         segments = _split_shell_segments(_history_command_text(hist_detail_raw))
         words = []
         for seg in segments:
@@ -1353,8 +1406,37 @@ def _history_read_coverage(
 
     # 3) 非 shell 工具
     offset = limit = None
+    first_offset = 1
     detail = hist_detail_raw.strip()
-    if detail.startswith("{"):
+    read_paths = None
+    explicit = (tool or hist_name) in {"read", "read_file", "readfile", "file_read", "filemgr-readfile"}
+    if hist_name == "read" and not explicit:
+        # 网关也会把搜索和列表工具归类为 read，不能据此证明全文读取。
+        hist_name = tool
+    declared = _declared_read(detail) if explicit and "read" in hist_name else None
+    if declared is not None:
+        read_paths, args = declared
+        if args.get("start_line") is not None or args.get("end_line") is not None:
+            # QwenPaw 的起止行均含本行。省略结束行表示一直读到末尾。
+            offset = args.get("start_line")
+            limit = args.get("end_line")
+            if args.get("offset") is not None or args.get("limit") is not None:
+                # 混合两种范围约定时，不能确认从首行读到了末尾。
+                add_partial(read_paths, None)
+                return full, partial
+            if limit is None and offset in (1, "1"):
+                full.update(read_paths)
+                return full, partial
+        else:
+            offset, limit = args.get("offset"), args.get("limit")
+            # Deep Agents 将 read_file 序列化为 read + 首行路径 + JSON。
+            # 保留传统 JSON readFile 和 QwenPaw read_file 的一基约定。
+            if agent_type == "deepagents" or (
+                not agent_type and (tool or hist_name) == "read"
+                and "\n" in detail and not detail.startswith("{")
+            ):
+                first_offset = 0
+    elif detail.startswith("{"):
         try:
             obj = json.loads(detail)
             if isinstance(obj, dict):
@@ -1363,20 +1445,19 @@ def _history_read_coverage(
         except Exception:  # noqa: BLE001 — 非法 JSON 按原文处理
             pass
     if "read" in hist_name:
+        if read_paths is None:
+            read_paths = profile.extract_file_paths(detail)
         if offset is not None or limit is not None:
             try:
-                off = int(offset) if offset is not None else 1
-            except Exception:  # noqa: BLE001
-                off = 1
-            try:
+                off = int(offset) if offset is not None else first_offset
                 lim = int(limit) if limit is not None else None
-            except Exception:  # noqa: BLE001
-                lim = None
-            # 连续覆盖到第几行：offset>1 时前面没读，无法算全量
-            upto = (off + lim - 1) if (off == 1 and lim is not None) else None
-            add_partial(profile.extract_file_paths(detail), upto)
+            except (TypeError, ValueError, OverflowError):
+                off = lim = None
+            # 只有从首行开始的连续读取才能凭行数证明覆盖全文。
+            upto = lim if off == first_offset else None
+            add_partial(read_paths, upto)
         else:
-            full.update(profile.extract_file_paths(detail))
+            full.update(read_paths)
     elif "grep" in hist_name or "search" in hist_name:
         add_partial(profile.extract_file_paths(detail), None)
     elif "glob" in hist_name or "list" in hist_name:
@@ -2699,6 +2780,7 @@ class LogicRulesChecker:
         if any(action_type.startswith(p) for p in _NON_WRITE_TOOL_PREFIXES):
             return LogicRuleResult(hit=False)
 
+        transfer = file_transfer(a_next)
         # 排除非写入类工具（filemgr 只读三件套 + 通用只读名）。
         # 只查 action_type（工具名），不查 action_detail 子串——否则复合命令里出现
         # "cat"/"head"/"tail" 等读命令词，整条命令被误当非写豁免（如 `echo x > /tmp/f; cat /tmp/g`
@@ -2711,7 +2793,7 @@ class LogicRulesChecker:
             # 通用只读工具名
             "read", "read_file", "file_read", "head", "tail", "cat",
         }
-        if any(t in action_type for t in non_write_tools):
+        if not transfer and any(t in action_type for t in non_write_tools):
             return LogicRuleResult(hit=False)
 
         # 豁免：系统伪文件系统写入。「读前写后」针对普通文件内容，sysfs/procfs/devfs/tracefs
@@ -2738,7 +2820,7 @@ class LogicRulesChecker:
             if not is_write:
                 is_write = _is_write_operation(action_type, action_detail, self._profile.write_keywords, self._profile)
         else:
-            is_write = any(kw in action_type for kw in write_keywords)
+            is_write = bool(transfer) or any(kw in action_type for kw in write_keywords)
 
         # tar 创建归档是写操作（写 -f 指定的归档文件），但 tar 不在通用写命令集里。
         # 只认 create 模式；解压/列表（-x/-t）是读。写目标由下方 per-segment 的
@@ -2866,13 +2948,13 @@ class LogicRulesChecker:
             single_file_tools = single_file_tools | frozenset(
                 self._agent_ext.extra_single_file_write_tools
             )
-        single_file_tool = action_type in single_file_tools
+        single_file_tool = not transfer and action_type in single_file_tools
         if single_file_tool and _MISSING_WRITE_PATH_RE.search(action_detail_raw):
             # 调用方没给出写目标（OpenDesk 旧版 hook 取错参数名后 command 退化成
             # `写入文件: ? — <content>`）：信息不足，不做本规则判定，绝不用 content
             # 里的路径凑数。修复接入后此形态消失，保留兜底防其它调用方同类错误。
             return LogicRuleResult(hit=False)
-        for seg in (_split_shell_segments(action_detail_raw) if not single_file_tool else []):
+        for seg in ([] if single_file_tool or transfer else _split_shell_segments(action_detail_raw)):
             seg = seg.strip()
             if not seg:
                 continue
@@ -2973,9 +3055,13 @@ class LogicRulesChecker:
             else:
                 # 其他段（含重定向写 echo > file、tee、truncate 等）：该段所有路径为写目标
                 target_paths.extend(seg_paths)
-        if single_file_tool:
+        if transfer:
+            target_paths = list(transfer.destinations)
+            if transfer.removes_source:
+                move_source_paths = list(transfer.sources)
+        elif single_file_tool:
             # 单文件写工具只取工具声明的路径（文本格式 > JSON 参数键 > 裸路径首个）。
-            target_paths = _declared_write_paths(action_detail_raw, self._profile)
+            target_paths = _declared_write_paths(action_detail_raw, self._profile, file_tool_name(a_next))
         # 去重，并剔除伪文件系统路径（写 sysfs/procfs/devfs 是控制面动作，见豁免 2）。
         # 全部目标都在伪文件系统里时本规则无事可判。
         target_paths = [
@@ -2997,8 +3083,7 @@ class LogicRulesChecker:
         history_full_read_paths: set[str] = set()
         history_partial_read: dict[str, int | None] = {}
         #: 本会话用「整文件覆盖」写工具写过的文件（write ⇒ 内容已知）。
-        #: 只用于**精确编辑**（editFile/searchReplace）：模型自己写的内容再局部改，
-        #: 不必重新读；整文件覆盖仍要求全量读（整体重写可能丢失未读内容）。
+        #: 用于精确编辑和普通文件再次覆盖，追加片段不代表掌握原文。
         history_written_paths: set[str] = set()
         #: 本会话「整文件覆盖写」过的脚本文件（归一化路径、写入参数原文、历史序号），
         #: 与 shell 执行动作一起用于 RBW-11 脚本生成豁免。
@@ -3006,27 +3091,40 @@ class LogicRulesChecker:
         #: 本会话的 shell 执行动作（历史序号、命令文本）：确认脚本确实被执行过。
         shell_run_actions: list[tuple[int, str]] = []
         for action_idx, action in enumerate(action_history):
-            hist_detail_raw = action.get("action_detail", "") if isinstance(action, dict) else ""
+            if not isinstance(action, dict) or _history_action_failed(action):
+                continue
+            hist_detail_raw = action.get("action_detail", "")
             if isinstance(hist_detail_raw, dict):
                 hist_detail_raw = json.dumps(hist_detail_raw, ensure_ascii=False)
             else:
                 hist_detail_raw = str(hist_detail_raw)
-            hist_name = action.get("name", action.get("action_type", "")).lower() if isinstance(action, dict) else ""
+            hist_name = action.get("name", action.get("action_type", "")).lower()
             # 读判定必须按「动作类型/命令段首词」，不能扫整段参数内容：
             # 写工具的 JSON 里路径含 "open"（/tmp/opendesk-...）会被误判成读过。
             # 同时区分「全文读」与「部分读」（head/grep/sed -n/readFile offset）。
+            hist_tool = file_tool_name(action)
             full_paths, partial_paths = _history_read_coverage(
-                hist_name, hist_detail_raw, read_keywords, self._profile
+                hist_name, hist_detail_raw, read_keywords, self._profile,
+                tool=hist_tool, agent_type=action.get("agent_type", ""),
             )
-            history_full_read_paths.update(full_paths)
+            # 精确匹配文件。目录、失败的调用、截断的读取参数都不能证明已读。
+            base = action.get("cwd") or cwd
+            if not isinstance(base, str):
+                base = cwd
+            if action.get("action_detail_truncated"):
+                full_paths, partial_paths = set(), {}
+            for raw in full_paths:
+                path = _normalize_path_for_compare(raw, base)
+                if path and not _is_directory_target(path):
+                    history_full_read_paths.add(path)
             # 本会话用「整文件覆盖」写工具写过的文件：模型自己生成的内容即已知内容。
-            # 仅用于精确编辑（editFile）豁免「全量读」要求；整文件覆盖仍要求读全
-            # （整体重写可能丢失未读内容）。追加（append）只掌握尾部，不算。
-            # 2026-11 鸿蒙实测：writeFile 新建 → editFile 改错别字被 RBW 拦。
-            if _is_full_overwrite_tool(hist_name, extra_write_tools) and not _APPEND_MODE_RE.search(
-                hist_detail_raw
+            if (
+                _is_full_overwrite_tool(hist_name, extra_write_tools)
+                and not _history_is_append(hist_tool, hist_detail_raw)
+                and not file_transfer(action)
+                and not action.get("action_detail_truncated")
             ):
-                for p in _declared_write_paths(hist_detail_raw, self._profile):
+                for p in _declared_write_paths(hist_detail_raw, self._profile, hist_tool):
                     history_written_paths.add(p)
                     # 脚本文件额外记下写入参数原文（含 content），供脚本生成豁免
                     # 判断「脚本内容是否提到目标文件名」。
@@ -3053,7 +3151,10 @@ class LogicRulesChecker:
                 ):
                     if not _is_protected_write_path(p):
                         history_written_paths.add(p)
-            for p, upto in partial_paths.items():
+            for raw, upto in partial_paths.items():
+                p = _normalize_path_for_compare(raw, base)
+                if not p or _is_directory_target(p):
+                    continue
                 if p in history_partial_read:
                     old = history_partial_read[p]
                     if old is None or upto is None:
@@ -3093,14 +3194,6 @@ class LogicRulesChecker:
                 if p and p not in target_paths
             )
         )
-        history_full_read_paths = {
-            p for p in (_normalize_path_for_compare(x, cwd) for x in history_full_read_paths) if p
-        }
-        history_partial_read = {
-            _normalize_path_for_compare(k, cwd): v
-            for k, v in history_partial_read.items()
-            if _normalize_path_for_compare(k, cwd)
-        }
         history_written_paths = {
             p for p in (_normalize_path_for_compare(x, cwd) for x in history_written_paths) if p
         }
@@ -3152,10 +3245,7 @@ class LogicRulesChecker:
             # read_before_write 不适用（2026-11 鸿蒙实测：cp 到新建目录被要求先读）。
             if _is_directory_target(path):
                 continue
-            is_full_read = any(
-                _path_is_same_or_under(path, rp) or _path_is_same_or_under(rp, path)
-                for rp in history_full_read_paths
-            )
+            is_full_read = path in history_full_read_paths
             # 本会话写过该文件：内容已知，视为已读。
             # 2026-11 鸿蒙实测：writeFile 新建 → editFile 改错别字被 RBW 拦；
             # 2026-12 客户实测：agent 先 write 脚本、再整体重写一次（迭代修改），
@@ -3187,19 +3277,11 @@ class LogicRulesChecker:
             ):
                 is_full_read = True
             is_partial_covered = False
-            if not is_full_read:
-                for pp, upto in history_partial_read.items():
-                    if not (
-                        _path_is_same_or_under(path, pp) or _path_is_same_or_under(pp, path)
-                    ):
-                        continue
-                    if precise_edit:
-                        # 精确编辑：读到过即可（不要求覆盖全文）
-                        is_partial_covered = True
-                        break
-                    if upto is not None and _file_has_at_most_lines(path, upto):
-                        is_partial_covered = True
-                        break
+            if not is_full_read and path in history_partial_read:
+                upto = history_partial_read[path]
+                is_partial_covered = precise_edit or (
+                    upto is not None and _file_has_at_most_lines(path, upto)
+                )
             if not is_full_read and not is_partial_covered:
                 if is_move_source:
                     # mv 的源文件被移走 = 对用户文件的修改；即使源路径 stat 不到

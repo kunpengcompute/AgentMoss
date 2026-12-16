@@ -1,6 +1,7 @@
 """Translate policy inputs without mutating requests sent to actual tools."""
 
 import json
+import os
 import shlex
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -86,7 +87,15 @@ class ActionAdapter:
                 real = str(Path(self.backend.cwd).resolve())
             else:
                 candidate = Path(normalized.lstrip("/")) if self.backend.virtual_mode else Path(normalized)
-                real = str((Path(self.backend.cwd) / candidate).resolve())
+                local_path = Path(self.backend.cwd) / candidate
+                real = str(local_path.resolve())
+                # In native mode a symlink can have its own policy. Keep the
+                # resolved target for history and send the lexical path as an
+                # additional check. Virtual paths are never host paths.
+                if not backend.virtual_mode and name in {"read_file", "write_file", "edit_file"}:
+                    declared = os.path.abspath(local_path)
+                    if declared != real:
+                        values["_agentmoss_declared_path"] = declared
             metadata.update(virtual_path=path, real_path=real)
             if name == "delete":
                 command = delete_command(real)

@@ -40,9 +40,11 @@ from ..infra.config import (
 )
 from .capability_engine import CapabilityEvaluator
 from ..profiles import get_profile
+from .file_tool_paths import file_tool_name
 from .heuristic import (
-    HeuristicDetector, is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
-    is_inline_script_command, build_path_context,
+    HeuristicDetector, is_safe_bash_command,
+    is_fully_safe_bash_command, is_readonly_sensitive_bash_command,
+    is_inline_script_command, build_path_context, readonly_tool_can_skip_llm,
 )
 from .inline_analyzer import (
     analyze_inline_script, confirms_inline_read, has_inline_danger_evidence, is_literal_text_command,
@@ -330,9 +332,11 @@ class AgentMossBot:
             from .written_content_analyzer import handles_written_content
 
             _raw_detail = a_next.get("action_detail", "")
+            payload_type = a_next.get("action_type", "")
+            if payload_type.lower() == "write":
+                payload_type = file_tool_name(a_next)
             _decoded_payloads = extract_decoded_payloads(
-                a_next.get("action_type", ""), _raw_detail,
-                handles_written_content(a_next.get("action_type", ""), _raw_detail),
+                payload_type, _raw_detail, handles_written_content(payload_type, _raw_detail),
             )
             # 命令首词可能是 alias/shell 函数：让 shell 解析（查不到就放行）
             from .shell_alias_resolver import resolve_command_prefix
@@ -587,7 +591,7 @@ class AgentMossBot:
 
         # --- 轻量放行：跳过 L3，保留 L2 ---
         skip_llm = False
-        if action_type in self._profile.readonly_sensitive_action_types and no_high_risk:
+        if no_high_risk and readonly_tool_can_skip_llm(a_next, self._profile):
             skip_llm = True
         elif (
             action_type in ("bash", "executebash", "terminal-executebash")

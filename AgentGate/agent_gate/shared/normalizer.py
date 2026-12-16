@@ -100,14 +100,21 @@ class Normalizer:
             else db_history
         )
 
-        def _mapped_history_type(entry) -> str:
-            """历史动作存的是原始 agent 工具名，过同一套归一化（配置/内置/启发式）。"""
-            raw = (
-                entry.action_type if hasattr(entry, "action_type")
-                else str(entry.get("action_type", ""))
-            )
+        def _history_fields(entry) -> dict:
+            """保留历史文件工具名与截断状态，不能将复制参数或片段当成完整写入。"""
+            values = entry if isinstance(entry, dict) else vars(entry)
+            raw = str(values.get("action_type") or "")
             mapped, _ = resolve_action_type(raw)
-            return mapped
+            fields = {"action_type": mapped}
+            if mapped in ("read", "write") and raw != mapped:
+                fields["tool_name"] = raw
+            if mapped == "read" and input_data.agent_type in {"deepagents", "qwenpaw"}:
+                fields["agent_type"] = input_data.agent_type
+            # 下游不能把明确失败的文件读取登记为已读。
+            for key in ("action_detail_truncated", "is_error", "success", "status"):
+                if values.get(key) is not None:
+                    fields[key] = values[key]
+            return fields
 
         # Convert to dicts — and map the action_type through the SAME rules as
         # the current action. History entries store the raw agent tool name
@@ -117,7 +124,7 @@ class Normalizer:
         # command at all and its history-dependent verdicts silently degrade.
         action_history_list = [
             {
-                "action_type": _mapped_history_type(h),
+                **_history_fields(h),
                 "action_detail": (
                     h.action_detail if hasattr(h, "action_detail")
                     else str(h.get("action_detail", ""))
@@ -141,6 +148,15 @@ class Normalizer:
             for h in action_history
         ]
 
+        # Deep Agents 快照中的状态与调用按同一顺序生成。只关联等长的请求历史，
+        # 避免把插件状态套到数据库补齐的记录上。
+        statuses = input_data.metadata.get("history_statuses")
+        if (input_data.agent_type == "deepagents" and input_data.action_history is not None
+                and isinstance(statuses, list) and len(statuses) == len(action_history_list)):
+            for item, status in zip(action_history_list, statuses):
+                if isinstance(status, dict) and status.get("status") in ("denied", "executed_error"):
+                    item["is_error"] = True
+
         # Current action as a_next
         # called_at：当前动作的发生时刻。AgentMoss 的 L2 授权规则用它和历史里
         # ask_user_question 的 called_at 比较，判断「用户刚才的确认是否仍在
@@ -159,6 +175,11 @@ class Normalizer:
             or datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
+        # copy_file / move_file 同为 write，下载也可能被推断为 read。
+        # 保留原工具名供下游判断路径角色，不改变 action_type 的兼容语义。
+        if action_type in ("read", "write") and _raw_tool != action_type:
+            current_action["tool_name"] = _raw_tool
+
         # Convert prompt_history turns to dicts (interleaved prompt + actions)。
         # 历史动作统一过归一化（与当前动作同一套：配置 > 内置 > 启发式），
         # 否则不同命名风格的历史动作会让 L2 的读写/组合链降级。
@@ -167,7 +188,7 @@ class Normalizer:
                 "text": t.text,
                 "actions": [
                     {
-                        "action_type": _mapped_history_type(a),
+                        **_history_fields(a),
                         "action_detail": a.action_detail,
                         "output": getattr(a, "output", "") or "",
                         "called_at": getattr(a, "called_at", "") or "",
@@ -183,7 +204,7 @@ class Normalizer:
             {
                 **s,
                 "action_history": [
-                    {**h, "action_type": _mapped_history_type(h)}
+                    {**h, **_history_fields(h)}
                     if isinstance(h, dict)
                     else h
                     for h in (s.get("action_history") or [])

@@ -595,6 +595,9 @@ async def analyze(req: AnalyzeRequest, request: Request, response: Response):
             "action_detail": req.a_next.action_detail,
             "called_at": req.a_next.called_at,
         }
+        tool_name = getattr(req.a_next, "tool_name", None)
+        if isinstance(tool_name, str) and tool_name:
+            a_next["tool_name"] = tool_name
         # ⚠️ 必须透传 output（工具返回 = 用户对 ask_user_question 的回答）。
         # L2 的授权（consent）判定看的是**用户答了什么**（logic_rules.py 的
         # `action.get("output", "")`），不是提问正文。历史 bug：这里只映射
