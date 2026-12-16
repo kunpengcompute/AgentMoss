@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 from ..infra.config import (
     Config, get_deploy_role, get_llm_fail_mode,
-    is_brain_enabled, is_capability_enabled, is_llm_enabled,
+    is_brain_enabled, is_capability_force_disabled, is_llm_enabled,
 )
 from .capability_engine import CapabilityEvaluator
 from ..profiles import get_profile
@@ -2296,9 +2296,10 @@ def judge_security(
     eff_scenario_spec = scenario_id or os.getenv("AGENT_MOSS_SCENARIO", "")
     scenario_ext = get_scenario_extensions_multi(eff_scenario_spec) if _layer_on("scenario_rules_enabled") else None
     ext = AgentExtensions.merge(agent_ext, scenario_ext)
-    # 能力边界（默认关闭）：开关 + 场景配置都满足才加载；不改变任何拦截行为。
+    # 能力边界：主开关是控制台场景策略 enabled（热生效）；部署级
+    # AGENT_MOSS_CAPABILITY_ENABLED=0 仅作运维强制关闭兜底。只做提前放行，不拦截。
     capability_policy = None
-    if _layer_on("scenario_rules_enabled") and is_capability_enabled():
+    if _layer_on("scenario_rules_enabled") and not is_capability_force_disabled():
         from ..scenarios.capability import load_capability_policy
         capability_policy = load_capability_policy(eff_scenario_spec)
     agent = AgentMossBot(
