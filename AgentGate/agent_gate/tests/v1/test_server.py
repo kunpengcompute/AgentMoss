@@ -433,6 +433,13 @@ class TestToolNameMapping:
         assert action["action_type"] == expected
         assert action["tool_name"] == tool
 
+    def test_unchanged_tool_name_is_not_added(self, client):
+        action = self._forwarded_payload(
+            client, tool_name="bash", command="ls",
+        )["a_next"]
+        assert action["action_type"] == "bash"
+        assert "tool_name" not in action
+
     def test_history_keeps_write_identity_and_truncation(self, client):
         payload = self._forwarded_payload(
             client, tool_name="bash", command="python3 /tmp/test.py",
@@ -460,6 +467,95 @@ class TestToolNameMapping:
         history = payload["action_history"]
         assert [h["action_type"] for h in history] == ["read", "read"]
         assert [h["tool_name"] for h in history] == ["read_file", "search"]
+
+    def test_history_preserves_agent_type_for_reads(self, client):
+        payload = self._forwarded_payload(
+            client, agent_type="qwenpaw", tool_name="bash", command="cat a",
+            action_history=[
+                {"action_type": "read_file", "action_detail": "a"},
+                {"action_type": "write_file", "action_detail": "b\nc"},
+            ],
+        )
+        history = payload["action_history"]
+        assert history[0]["agent_type"] == "qwenpaw"
+        assert "agent_type" not in history[1]
+
+    def test_deepagents_history_statuses_mark_errors(self, client):
+        payload = self._forwarded_payload(
+            client, agent_type="deepagents", tool_name="read_file", command="a",
+            action_history=[
+                {"action_type": "read_file", "action_detail": "a"},
+                {"action_type": "read_file", "action_detail": "b"},
+                {"action_type": "read_file", "action_detail": "c"},
+            ],
+            metadata={"history_statuses": [
+                {"status": "ok"}, {"status": "denied"}, {"status": "executed_error"},
+            ]},
+        )
+        history = payload["action_history"]
+        assert [h.get("is_error") for h in history] == [None, True, True]
+        assert all(h.get("agent_type") == "deepagents" for h in history)
+
+    def test_history_statuses_ignored_on_mismatch_or_other_agent(self, client):
+        mismatch = self._forwarded_payload(
+            client, agent_type="deepagents", tool_name="bash", command="ls",
+            action_history=[
+                {"action_type": "read_file", "action_detail": "a"},
+                {"action_type": "read_file", "action_detail": "b"},
+            ],
+            metadata={"history_statuses": [{"status": "denied"}]},
+        )
+        assert all("is_error" not in h for h in mismatch["action_history"])
+
+        other_agent = self._forwarded_payload(
+            client, agent_type="qwenpaw", tool_name="bash", command="ls",
+            action_history=[{"action_type": "read_file", "action_detail": "a"}],
+            metadata={"history_statuses": [{"status": "denied"}]},
+        )
+        assert "is_error" not in other_agent["action_history"][0]
+
+    def test_prompt_and_session_history_keep_identity_and_status(self, client):
+        payload = self._forwarded_payload(
+            client, agent_type="deepagents", tool_name="bash", command="ls",
+            prompt_history=[{
+                "text": "read",
+                "actions": [{
+                    "action_type": "read_file", "action_detail": "a",
+                    "action_detail_truncated": True, "is_error": False,
+                    "success": False, "status": "executed_error",
+                }],
+            }],
+            session_history=[{
+                "session_id": "prev",
+                "action_history": [
+                    {
+                        "action_type": "copyFile", "action_detail": "a\nb",
+                        "action_detail_truncated": True, "is_error": True,
+                        "success": False, "status": "denied",
+                    },
+                    {"action_type": "read_file", "action_detail": "README.md"},
+                ],
+            }],
+        )
+        prompt_action = payload["prompt_history"][0]["actions"][0]
+        assert prompt_action["action_type"] == "read"
+        assert prompt_action["tool_name"] == "read_file"
+        assert prompt_action["agent_type"] == "deepagents"
+        assert prompt_action["action_detail_truncated"] is True
+        assert prompt_action["is_error"] is False
+        assert prompt_action["success"] is False
+        assert prompt_action["status"] == "executed_error"
+
+        session_actions = payload["session_history"][0]["action_history"]
+        assert session_actions[0]["action_type"] == "write"
+        assert session_actions[0]["tool_name"] == "copyFile"
+        assert session_actions[0]["action_detail_truncated"] is True
+        assert session_actions[0]["is_error"] is True
+        assert session_actions[0]["success"] is False
+        assert session_actions[0]["status"] == "denied"
+        assert session_actions[1]["action_type"] == "read"
+        assert session_actions[1]["tool_name"] == "read_file"
+        assert session_actions[1]["agent_type"] == "deepagents"
 
     def test_history_entries_use_the_same_mapping(self, client):
         """History must be mapped too — the DB stores the raw tool name."""

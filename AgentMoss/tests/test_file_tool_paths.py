@@ -77,6 +77,8 @@ def test_ambiguous_transfer_checks_both_paths(decide, src, dst):
 def qwenpaw_plugin():
     # 只替代可选宿主 SDK，使用插件本身的请求序列化函数。
     path = Path(__file__).parents[1] / "integrations/qwenpaw-plugin/agentmoss_gate.py"
+    if not path.is_file():
+        pytest.skip("qwenpaw integration is not present in this scenario")
     spec = importlib.util.spec_from_file_location("qwenpaw_gate", path)
     plugin = importlib.util.module_from_spec(spec)
     stubs = {name: MagicMock() for name in (
@@ -375,7 +377,14 @@ def deepagents_adapter(tmp_path):
     # 只替代可选 SDK 的本地后端与路径校验，序列化由实际适配器完成。
     from types import SimpleNamespace
 
-    path = Path(__file__).parents[1] / "integrations/deepagents-plugin/src/agentmoss_deepagents/actions.py"
+    repo_root = Path(__file__).parents[1]
+    candidates = (
+        repo_root / "editions/boostkit/integrations/deepagents-plugin/src/agentmoss_deepagents/actions.py",
+        repo_root / "integrations/deepagents-plugin/src/agentmoss_deepagents/actions.py",
+    )
+    path = next((p for p in candidates if p.is_file()), candidates[0])
+    if not path.is_file():
+        pytest.skip("deepagents integration is not present in this scenario")
     spec = importlib.util.spec_from_file_location("deepagents_actions", path)
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {

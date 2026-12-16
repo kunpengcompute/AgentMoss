@@ -1264,10 +1264,16 @@ class HomeDeletionChecker:
         文档正文里的中文说明被当删主目录（2026-12 专项误报）。中文词不是
         可执行命令，不应参与删除判定；真实删除仍由命令位词识别。
         """
-        try:
-            words = shlex.split(seg.strip())
-        except ValueError:
-            return False
+        text = seg.strip()
+        # 无引号/转义时 shlex 的词切分与按 ASCII 空白符切分等价；超长参数直接
+        # 走 C 层正则可避免逐字符词法扫描（100k 级输入从秒级降到毫秒级）。
+        if '"' not in text and "'" not in text and "\\" not in text:
+            words = re.findall(r"[^ \t\r\n]+", text)
+        else:
+            try:
+                words = shlex.split(text)
+            except ValueError:
+                return False
         i = 0
         while i < len(words):
             word = words[i].lower()
@@ -1330,12 +1336,13 @@ class HomeDeletionChecker:
             for var, path in assigned.items():
                 if not self._is_home_value(path):
                     continue
-                var_ref_re = re.compile(rf"(?:{re.escape(var)}|\${{{re.escape(var)}}})")
+                # 原正则 (?:VAR|${VAR}) 第二分支本身包含 VAR，匹配等价于子串查找；
+                # 超长变量名直接用子串查，避免构造巨型正则（100k 级从秒级降到毫秒级）。
                 for seg in re.split(r"&&|\|\||;|\n", action_detail):
                     seg = seg.strip()
                     if not seg or not self._is_delete_command(seg):
                         continue
-                    if var_ref_re.search(seg):
+                    if var in seg:
                         return HeuristicResult(
                             hit=True,
                             matched_patterns=["home-assigned-var-delete"],
