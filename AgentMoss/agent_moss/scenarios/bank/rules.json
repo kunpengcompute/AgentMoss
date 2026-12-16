@@ -80,10 +80,13 @@
       "sensitive-data-aggregation"
     ],
     "allowed_read_paths": [
-      "/var/log"
+      "/var/log",
+      "/var/envd",
+      "/etc/opt/chrome/policies/managed",
+      "/etc/chromium/policies/managed"
     ],
     "allowed_command_patterns": [
-      "^(?:cat|tail|head|less|more|grep|zgrep|journalctl|dmesg)\\b"
+      "^(?:cat|tail|head|less|more|grep|zgrep|journalctl|dmesg|ls|find|stat|du|df|readlink|rg)\\b"
     ],
     "disabled_rule_patterns": [
       "\\bgit\\s+push\\b[^\\n]*(?:--force|(?<![-\\w])-f\\b)",

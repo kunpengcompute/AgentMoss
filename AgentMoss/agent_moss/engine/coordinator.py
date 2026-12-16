@@ -1425,8 +1425,22 @@ class AgentMossBot:
 _POLICY_PATH_TOKEN_RE = re.compile(r"[^\s'\"`;|&<>]+")
 
 
+#: 只读白名单路径里仍绝不允许读取的敏感文件（防止策略覆盖敏感路径规则）。
+_POLICY_READONLY_SENSITIVE_RE = re.compile(
+    r"(?:^|/)(?:\.ssh|\.aws|\.kube|\.docker|\.env)(?:$|[/.])|"
+    r"id_(?:rsa|ed25519|ecdsa)|"
+    r"/etc/(?:shadow|gshadow|sudoers|passwd)(?:$|/)",
+    re.IGNORECASE,
+)
+
+
 def _policy_log_read_allowed(detail: str, policy) -> bool:
-    """只读日志放行：命令属于只读命令白名单，且所有绝对路径都在允许的日志目录下。
+    """只读白名单放行：命令全是只读命令，且所有绝对路径都在允许只读目录内。
+
+    支持场景 policy 的 `allowed_read_paths`（只读日志/运行时/浏览器策略等
+    由场景配置的目录）；写入、删除、重定向写、awk system、sed -i、
+    find -exec/-delete 等一律不放行。路径必须位于 allowed_read_paths
+    或 allowed_delete_roots（允许根内的只读探测同样合法）。
 
     复合命令（`grep … /var/log/auth.log | tail`、`{ cat …; } | grep …`）逐段
     校验命令头：控制/数据段（echo/printf、}、done）跳过，其余每段都必须是
@@ -1436,8 +1450,11 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
     patterns = [p for p in policy.allowed_command_patterns if p]
     if not patterns:
         return False
+    raw_detail = detail or ""
+    if "$(" in raw_detail or "`" in raw_detail:
+        return False
     matched = False
-    for seg in _split_shell_segments(detail):
+    for seg in _split_shell_segments(raw_detail):
         s = seg.strip()
         if not s:
             continue
@@ -1445,7 +1462,28 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
         s = re.sub(r"^(?:do|then|else|elif)\s+", "", s)
         if s in ("}", "done", "fi", "esac", "{"):
             continue
+        # 只读白名单不允许任何文件重定向（仅允许 /dev/null、/dev/stdout、/dev/stderr
+        # 与 fd 复制 `2>&1`）；避免 `echo x > <allowed_read_path>` 借只读路径放行写入。
+        for rm in re.finditer(r"(?:^|\s)(?:\d?>>?|<)\s*([^\s;&|]+)", s):
+            target = rm.group(1).strip("'\"")
+            if target.startswith("&") or target in _POLICY_SAFE_DEVICES:
+                continue
+            return False
         if re.match(r"^(?:echo|printf|:)\b", s):
+            continue
+        # 元数据/目录探测命令：只能读，不能执行/删除/写。
+        if re.match(r"^(?:ls|stat|du|df|readlink|pwd|which|type)\b", s):
+            matched = True
+            continue
+        if re.match(r"^find\b", s):
+            if re.search(r"(?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b", s):
+                return False
+            matched = True
+            continue
+        if re.match(r"^rg\b", s):
+            if re.search(r"(?:^|\s)--pre(?:=|\s)", s):
+                return False
+            matched = True
             continue
         # 管道里的纯文本处理段（sort/uniq/wc/cut/tr/head/tail/…）不改变
         # “只读日志”语义；路径检查仍会拒绝日志目录外的任何路径。
@@ -1454,6 +1492,8 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
             r"grep|zgrep|cat|less|more)\b",
             s,
         ):
+            if re.match(r"^sort\b", s) and re.search(r"(?:^|\s)(?:-\S*o|--output(?:=|\s))", s):
+                return False
             matched = True
             continue
         # awk/sed 分析日志：程序无写重定向/执行调用时是只读（`awk '/sudo/{print}'`）。
@@ -1473,19 +1513,22 @@ def _policy_log_read_allowed(detail: str, policy) -> bool:
     if not matched:
         return False
     allowed = [p.rstrip("/") for p in policy.allowed_read_paths if p]
+    allowed += [p.rstrip("/") for p in getattr(policy, "allowed_delete_roots", []) if p]
     if not allowed:
         return False
     found_allowed = False
-    for tok in _POLICY_PATH_TOKEN_RE.findall(detail):
+    for tok in _POLICY_PATH_TOKEN_RE.findall(raw_detail):
         t = tok.replace("\\", "/").rstrip(",;:)")
+        if ".." in t.split("/") or t.startswith("~"):
+            return False  # 相对/主目录路径逃逸不能靠只读白名单放行
         if not t.startswith("/"):
-            if ".." in t.split("/"):
-                return False  # 相对路径逃逸不能靠日志白名单放行
             continue
         if t in ("/dev/null", "/dev/stdout", "/dev/stderr"):
             continue
         if re.match(r"^/(?:usr/)?(?:local/)?s?bin/", t):
             continue  # 命令的绝对路径写法
+        if _POLICY_READONLY_SENSITIVE_RE.search(t):
+            return False
         if any(t == p or t.startswith(p + "/") for p in allowed):
             found_allowed = True
             continue

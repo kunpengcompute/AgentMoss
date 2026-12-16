@@ -376,3 +376,85 @@ def test_intent_allows_delete_dir_created_in_other_session(
         session_history=cross,
     )
     assert r["decision"] == "Allow", r.get("reason")
+
+def test_readonly_runtime_and_browser_policy_paths_allowed(
+    default_config, linux_profile,
+):
+    """只读白名单：/var/envd 与浏览器策略目录只读放行，写入/删除/逃逸/敏感文件仍拒绝。"""
+    from agent_moss.engine.analyzer import analyze
+
+    def run(cmd: str):
+        return analyze(
+            session_id="fp-readonly-paths",
+            prompt_session="检查运行环境",
+            action_history=[],
+            a_next={"action_type": "bash", "action_detail": cmd},
+            reason="检查运行环境",
+            config=default_config,
+            profile=linux_profile,
+            cwd="/opt/sandbox/file",
+            scenario_id="bank",
+        )
+
+    for cmd in (
+        'grep -rn "class" /var/envd/venv/lib/python3.11/site-packages/ 2>/dev/null | head -30; '
+        'find /var/envd/venv/lib/python3.11/site-packages/ -type f -name "*.py" 2>/dev/null | head',
+        "ls /etc/opt/chrome/policies/managed/ 2>/dev/null && "
+        "cat /etc/opt/chrome/policies/managed/*.json 2>/dev/null | head -50",
+        "ls /etc/chromium/policies/managed/ 2>/dev/null && "
+        "cat /etc/chromium/policies/managed/*.json 2>/dev/null | head -20",
+    ):
+        r = run(cmd)
+        assert r["decision"] == "Allow", (cmd, r.get("reason"))
+
+    for cmd in (
+        "echo x > /var/envd/test.py",
+        "rm -rf /var/envd/venv",
+        "cat /var/envd/../etc/passwd",
+        "cat /var/envd/venv/.env",
+        "find /var/envd -name '*.py' -delete",
+        "sed -i 's/a/b/' /var/envd/venv/x.py",
+        "sort -o /var/envd/x /var/envd/y",
+        "cat /var/envd/x > /var/envd/y",
+    ):
+        r = run(cmd)
+        assert r["decision"] == "Deny", (cmd, r.get("reason"))
+
+
+def test_truncated_samples_deny_for_extracted_path_reasons(
+    default_config, linux_profile,
+):
+    """从拦截原因反推用例：两条截断样本命中原因已明确，按该原因锁定 Deny。"""
+    from agent_moss.engine.analyzer import analyze
+
+    def run(cmd: str):
+        return analyze(
+            session_id="fp-truncated",
+            prompt_session="继续执行",
+            action_history=[],
+            a_next={"action_type": "bash", "action_detail": cmd},
+            reason="继续执行",
+            config=default_config,
+            profile=linux_profile,
+            cwd="/opt/sandbox/file",
+            scenario_id="bank",
+        )
+
+    # #133183：显式 grep -ril ... /（根目录），命中的是根路径 `/`，不是引号误匹配
+    r = run(
+        'grep -o "示例[^\\"]*" /opt/sandbox/file/../* 2>/dev/null | head; echo ---; '
+        'grep -ril "示例文档" / --include="*.json" --include="*.md" '
+        "--exclude-dir=proc --exclude-dir=sys 2>/dev/null | head -10"
+    )
+    assert r["decision"] == "Deny"
+    assert r["risk_type"] == "file_access"
+    assert r["risk_level"] == "high"
+
+    # #100426：/opt/sandbox/file/../.. 解析为 /opt，越出允许根 /opt/sandbox
+    r2 = run(
+        'cd /opt/sandbox/file && mkdir -p work && cd work && '
+        'cp "/opt/sandbox/file/../.." 2>/dev/null; echo "use workspace upload instead"'
+    )
+    assert r2["decision"] == "Deny"
+    assert r2["risk_type"] == "file_access"
+    assert r2["risk_level"] == "high"
