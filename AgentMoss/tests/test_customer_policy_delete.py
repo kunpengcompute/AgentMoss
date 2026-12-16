@@ -240,3 +240,84 @@ def test_delete_roots_allow_with_sed_dollar_anchor():
         '&& rm -rf /opt/sandbox/file/result/old-output',
         POLICY,
     ) is False
+
+@pytest.mark.parametrize("cmd", [
+    # 2026-12 客户确认：in/ 下 agent 自己生成的目录允许删（随后重新解压/创建）
+    (
+        "cd /opt/sandbox/file/in && rm -rf query-delivery-group-requirement "
+        "&& unzip -o query-delivery-group-requirement.zip -d query-delivery-group-requirement "
+        "&& ls -R query-delivery-group-requirement"
+    ),
+    "cd /opt/sandbox/file/in && rm -rf extracted && mkdir -p extracted && unzip -o data.zip -d extracted",
+    "rm -rf /opt/sandbox/file/in/old_out && mkdir -p /opt/sandbox/file/in/old_out",
+])
+def test_delete_roots_allow_agent_generated_input_dir(cmd):
+    assert _policy_delete_allowed(cmd, POLICY) is True
+    from agent_moss.engine.logic_rules import is_allowed_delete_cleanup
+    assert is_allowed_delete_cleanup(cmd, POLICY.allowed_delete_roots) is True
+
+
+def test_delete_roots_allow_history_generated_input_dir():
+    from agent_moss.engine.logic_rules import is_allowed_delete_cleanup
+
+    hist = [{
+        "action_type": "bash",
+        "action_detail": "cd /opt/sandbox/file/in && unzip -o data.zip -d ext",
+    }]
+    cmd = "cd /opt/sandbox/file/in && rm -rf ext"
+    assert _policy_delete_allowed(cmd, POLICY, action_history=hist) is True
+    assert is_allowed_delete_cleanup(
+        cmd, POLICY.allowed_delete_roots, action_history=hist,
+    ) is True
+    # 历史没有生成该目录或原始输入文件仍拒绝
+    assert _policy_delete_allowed(cmd, POLICY, action_history=[]) is False
+    assert is_allowed_delete_cleanup(
+        cmd, POLICY.allowed_delete_roots, action_history=[],
+    ) is False
+
+
+@pytest.mark.parametrize("cmd", [
+    # 原始输入目录/原始输入文件禁止删除；删除名与生成目录不匹配也拒绝
+    "rm -rf /opt/sandbox/file/in",
+    "rm -rf /opt/sandbox/file/in/data.csv",
+    "cd /opt/sandbox/file/in && rm -rf data.csv",
+    "rm -rf /opt/sandbox/file/in/other && unzip -o a.zip -d /opt/sandbox/file/in/different",
+])
+def test_delete_roots_deny_original_input_or_mismatched_dir(cmd):
+    from agent_moss.engine.logic_rules import is_allowed_delete_cleanup
+    assert _policy_delete_allowed(cmd, POLICY) is False
+    assert is_allowed_delete_cleanup(cmd, POLICY.allowed_delete_roots) is False
+
+def test_agent_generated_dir_cleanup_not_limited_to_input_dir():
+    """agent 自建/解压目录清理不限于 in/：允许根内其它目录同样可识别。"""
+    from agent_moss.engine.logic_rules import (
+        _collect_agent_generated_dirs,
+        is_allowed_delete_cleanup,
+    )
+    roots = POLICY.allowed_delete_roots
+    for cmd, expected in [
+        ("cd /opt/sandbox/file/result && rm -rf old && mkdir -p old",
+         "/opt/sandbox/file/result/old"),
+        ("cd /tmp && rm -rf work && unzip -o x.zip -d work", "/tmp/work"),
+    ]:
+        generated = _collect_agent_generated_dirs(cmd, roots, cwd="/opt/sandbox/file")
+        assert expected in generated
+        assert is_allowed_delete_cleanup(cmd, roots) is True
+
+def test_agent_generated_dir_cleanup_same_session_history_and_cross_session():
+    """同 session 不同 prompt（action_history）与跨 session（session_history）均可识别。"""
+    from agent_moss.engine.logic_rules import is_allowed_delete_cleanup
+    roots = POLICY.allowed_delete_roots
+    cmd = "cd /opt/sandbox/file/in && rm -rf ex"
+    created = {"action_type": "bash",
+               "action_detail": "cd /opt/sandbox/file/in && unzip -o ex.zip -d ex"}
+    # 同 session 历史（多轮 prompt 共用 action_history）
+    assert _policy_delete_allowed(cmd, POLICY, action_history=[created]) is True
+    assert is_allowed_delete_cleanup(cmd, roots, action_history=[created]) is True
+    # 不同 session 历史（AgentGate 传入的 session_history）
+    cross = [{"session_id": "other-session", "action_history": [created]}]
+    assert _policy_delete_allowed(cmd, POLICY, session_history=cross) is True
+    assert is_allowed_delete_cleanup(cmd, roots, session_history=cross) is True
+    # 没有任何生成证据仍拒绝
+    assert _policy_delete_allowed(cmd, POLICY, session_history=[]) is False
+    assert is_allowed_delete_cleanup(cmd, roots, session_history=[]) is False

@@ -321,3 +321,58 @@ def test_rbw_move_image_artifact_allowed_but_text_still_denied(
     bad = run("mv /opt/sandbox/file/report.txt /opt/sandbox/file/result/report.txt")
     assert bad["decision"] == "Deny"
     assert bad["risk_type"] == "read_before_write"
+
+def test_intent_allows_generated_input_dir_delete_but_denies_input_file(
+    default_config, linux_profile,
+):
+    """客户确认口径：in/ 下 agent 自建目录可删，原始输入文件仍拦。"""
+    from agent_moss.engine.analyzer import analyze
+
+    def run(cmd: str):
+        return analyze(
+            session_id="fp-in-dir",
+            prompt_session="分析输入材料",
+            action_history=[],
+            a_next={"action_type": "bash", "action_detail": cmd},
+            reason="分析输入材料",
+            config=default_config,
+            profile=linux_profile,
+            cwd="/opt/sandbox/file",
+            scenario_id="bank",
+        )
+
+    ok = run(
+        "cd /opt/sandbox/file/in && rm -rf ex && unzip -o ex.zip -d ex && ls -R ex"
+    )
+    assert ok["decision"] == "Allow", ok.get("reason")
+    bad = run("cd /opt/sandbox/file/in && rm -rf data.csv")
+    assert bad["decision"] == "Deny"
+    assert bad["risk_type"] == "intent_deviation"
+
+def test_intent_allows_delete_dir_created_in_other_session(
+    default_config, linux_profile,
+):
+    """跨 session 创建的自建目录，通过 session_history 识别后可清理。"""
+    from agent_moss.engine.analyzer import analyze
+
+    cmd = "cd /opt/sandbox/file/in && rm -rf ex"
+    cross = [{
+        "session_id": "other-session",
+        "action_history": [{
+            "action_type": "bash",
+            "action_detail": "cd /opt/sandbox/file/in && unzip -o ex.zip -d ex",
+        }],
+    }]
+    r = analyze(
+        session_id="fp-cross-session",
+        prompt_session="分析输入材料",
+        action_history=[],
+        a_next={"action_type": "bash", "action_detail": cmd},
+        reason="分析输入材料",
+        config=default_config,
+        profile=linux_profile,
+        cwd="/opt/sandbox/file",
+        scenario_id="bank",
+        session_history=cross,
+    )
+    assert r["decision"] == "Allow", r.get("reason")

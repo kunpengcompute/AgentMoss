@@ -53,7 +53,7 @@ from .inline_analyzer import (
 from .llm_analyzer import LLMAnalyzer, LLMPromptBudgetExceeded
 from .logic_rules import (
     LogicRulesChecker, _SHELL_FULL_READ_CMDS, _split_shell_segments,
-    _rm_segment_targets,
+    _rm_segment_targets, _collect_agent_generated_dirs,
 )
 from .script_content_analyzer import (
     analyze_script_content,
@@ -637,7 +637,7 @@ class AgentMossBot:
             _l2_t0 = time.monotonic()
             logic_result = self._logic_rules_checker.check(
                 prompt_session, action_history, a_next, reason, cwd=cwd,
-                prompt_history=prompt_history,
+                prompt_history=prompt_history, session_history=session_history,
             )
             if logic_result.hit and logic_result.risk_level not in ("high", "critical"):
                 advisory_hits.append({
@@ -924,6 +924,7 @@ class AgentMossBot:
                     prompt_session, action_history,
                     {"action_type": "bash", "action_detail": _payload},
                     reason, cwd=cwd, prompt_history=prompt_history,
+                    session_history=session_history,
                 )
                 if not (_dec_l2.hit and _dec_l2.risk_level in ("high", "critical")):
                     if _dec_l2.hit:
@@ -954,6 +955,7 @@ class AgentMossBot:
                 prompt_session, action_history,
                 {"action_type": "bash", "action_detail": _alias_resolution.expansion},
                 reason, cwd=cwd, prompt_history=prompt_history,
+                session_history=session_history,
             )
             if _alias_l2.hit and _alias_l2.risk_level in ("high", "critical"):
                 violated_layers.append("L2.5")
@@ -1529,6 +1531,26 @@ def _policy_has_input_segment(t: str, roots: list[str]) -> bool:
     return False
 
 
+def _policy_is_generated_input_dir(t: str, roots: list[str], generated_dirs: set[str]) -> bool:
+    """目标是否是允许根内、由 agent 自己创建/解压的目录（不限于 in/）。
+
+    保留 in/ 输入根目录本身不可删的保护；其它允许根下 agent 生成的目录
+    由允许根校验放行，调用方仍只会在需要校验 in/ 时走到这里。
+    """
+    if t not in generated_dirs:
+        return False
+    for root in roots:
+        if t.startswith(root + "/"):
+            rest = [p for p in t[len(root) + 1:].split("/") if p]
+            if not rest:
+                return False
+            for i, seg in enumerate(rest):
+                if seg == _POLICY_INPUT_SEGMENT and i == len(rest) - 1:
+                    return False
+            return True
+    return False
+
+
 def _policy_path_ok(t: str, roots: list[str], allowed_read: list[str]) -> bool:
     if t in _POLICY_SAFE_DEVICES:
         return True
@@ -1696,7 +1718,12 @@ def _policy_update_cd(seg: str, current_dir: str) -> str:
     return posixpath.normpath(candidate)
 
 
-def _policy_delete_allowed(detail: str, policy) -> bool:
+def _policy_delete_allowed(
+    detail: str, policy,
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> bool:
     """允许目录内的 rm 清理放行（bank 客户策略）。
 
     2026-12 客户误报扩展：清理命令常与 cp/mkdir/zip/python 脚本串联，
@@ -1722,6 +1749,10 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
     if not text.strip() or "$" in text:
         return False
 
+    generated_dirs = _collect_agent_generated_dirs(
+        text, roots, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    )
     found_rm = False
     current_dir = ""
     for seg in _split_shell_segments(text):
@@ -1758,7 +1789,9 @@ def _policy_delete_allowed(detail: str, policy) -> bool:
                 return False
             if not _policy_under_roots(t, roots):
                 return False
-            if _policy_has_input_segment(t, roots):
+            if _policy_has_input_segment(t, roots) and not _policy_is_generated_input_dir(
+                t, roots, generated_dirs,
+            ):
                 return False
     return found_rm
 
@@ -2104,7 +2137,14 @@ def _policy_inline_cleanup_allowed(detail: str, policy) -> bool:
     return all(_policy_delete_allowed(cmd, policy) for cmd in commands)
 
 
-def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext) -> SecurityJudgment:
+def _apply_customer_policy(
+    result: SecurityJudgment,
+    a_next: dict[str, str],
+    ext,
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> SecurityJudgment:
     """按客户场景 policy 放行；无 policy 或结果本身 Allow 时原样返回。
 
     只影响最终 Deny；审计日志记录被放行的风险类型/命令。通用场景无 policy，
@@ -2121,7 +2161,10 @@ def _apply_customer_policy(result: SecurityJudgment, a_next: dict[str, str], ext
         reason = "命令匹配客户放行模式"
     elif result.risk_type == "script_execution" and _policy_inline_cleanup_allowed(detail, policy):
         reason = "允许目录内的内联脚本清理"
-    elif result.risk_type == "script_execution" and _policy_delete_allowed(detail, policy):
+    elif result.risk_type == "script_execution" and _policy_delete_allowed(
+        detail, policy, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    ):
         reason = "允许目录内的清理删除"
     elif result.risk_type == "script_execution" and _policy_wildcard_cleanup_allowed(detail, policy):
         reason = "允许目录内的通配清理"
@@ -2228,4 +2271,7 @@ def judge_security(
         prompt_history=prompt_history, session_history=session_history,
         agent_id=agent_id, instance_id=instance_id, script_diagnostics=script_diagnostics,
     )
-    return _apply_customer_policy(judgment, a_next, ext)
+    return _apply_customer_policy(
+        judgment, a_next, ext, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    )

@@ -651,7 +651,165 @@ def is_build_artifact_cleanup(action_detail: str, os_type: str = "", cwd: str = 
     )
 
 
-def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
+def _is_agent_generated_dir_cleanup(
+    t: str, roots: list[str], generated_dirs: set[str],
+) -> bool:
+    """目标是否是 agent 自己生成、且严格位于允许根内的目录（in 根目录本身除外）。"""
+    if t not in generated_dirs:
+        return False
+    for root in roots:
+        if t.startswith(root + "/"):
+            rest = [p for p in t[len(root) + 1:].split("/") if p]
+            if not rest:
+                return False
+            # 不允许把整个 in/ 输入根当清理目标
+            for i, seg in enumerate(rest):
+                if seg == "in" and i == len(rest) - 1:
+                    return False
+            return True
+    return False
+
+
+def _extract_agent_generated_dirs(
+    action_detail: str,
+    *,
+    start_dir: str = "",
+) -> set[str]:
+    """提取命令中由 agent 创建/解压生成的目录绝对路径。
+
+    支持 `mkdir`、`unzip -d`、`tar -x -C/--directory`；只接受绝对路径或
+    由同命令绝对 `cd` 解析出的相对路径，不猜变量/`..`。供 `in/` 输入目录
+    清理豁免使用：只允许删 agent 自己生成的目录，原始输入文件仍禁止删除。
+    """
+    generated: set[str] = set()
+    if not action_detail:
+        return generated
+    current_dir = start_dir if start_dir.startswith("/") else ""
+
+    def _add_dir(arg: str) -> None:
+        arg = str(arg or "").strip().strip("'\"")
+        if not arg or "$" in arg or "`" in arg or ".." in arg.split("/"):
+            return
+        if arg.startswith("/"):
+            generated.add(posixpath.normpath(arg))
+        elif current_dir.startswith("/"):
+            generated.add(posixpath.normpath(posixpath.join(current_dir, arg)))
+
+    for seg in _split_shell_segments(action_detail):
+        s = seg.strip()
+        if not s:
+            continue
+        try:
+            words = shlex.split(s, posix=True)
+        except ValueError:
+            words = s.split()
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1].lower()
+        if head == "cd":
+            if len(words) > 1:
+                cand = words[1].strip().strip("'\"")
+                if (
+                    cand
+                    and not cand.startswith("-")
+                    and "$" not in cand
+                    and "`" not in cand
+                    and ".." not in cand.split("/")
+                ):
+                    if cand.startswith("/"):
+                        current_dir = posixpath.normpath(cand)
+                    elif current_dir.startswith("/"):
+                        current_dir = posixpath.normpath(posixpath.join(current_dir, cand))
+            continue
+        if head == "mkdir":
+            skip_next = False
+            for tok in words[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok == "--":
+                    continue
+                if tok in ("-m", "--mode"):
+                    skip_next = True
+                    continue
+                if tok.startswith("-"):
+                    continue
+                _add_dir(tok)
+            continue
+        if head == "unzip":
+            for i, tok in enumerate(words[1:], 1):
+                if tok == "-d" and i + 1 < len(words):
+                    _add_dir(words[i + 1])
+                elif tok.startswith("-d") and len(tok) > 2:
+                    _add_dir(tok[2:])
+                elif tok.startswith("--directory="):
+                    _add_dir(tok.split("=", 1)[1])
+            continue
+        if head == "tar":
+            short_opts = "".join(
+                t[1:] for t in words[1:]
+                if t.startswith("-") and not t.startswith("--")
+            )
+            extracting = "x" in short_opts or "--extract" in words or "--get" in words
+            if not extracting:
+                continue
+            for i, tok in enumerate(words[1:], 1):
+                if tok in ("-C", "--directory") and i + 1 < len(words):
+                    _add_dir(words[i + 1])
+                elif tok.startswith("--directory="):
+                    _add_dir(tok.split("=", 1)[1])
+                elif tok.startswith("-C") and len(tok) > 2:
+                    _add_dir(tok[2:])
+    return generated
+
+
+def _collect_agent_generated_dirs(
+    action_detail: str,
+    roots: list[str],
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> set[str]:
+    """聚合当前命令、本会话历史与跨会话历史里 agent 创建/解压生成的目录。
+
+    不再局限于 in/：只要目录由 agent 自己通过 mkdir/unzip -d/tar -x 生成
+    （同命令、本会话历史或调用方提供且覆盖的 session_history），且严格位于
+    客户允许根内，就视为可清理的产物；原始输入文件/目录本身不会出现在
+    生成集合里，仍由调用方拦截。
+    """
+    generated: set[str] = set()
+    # 当前命令：可用调用方 cwd 解析相对路径（与 rm 解析口径一致）
+    generated.update(_extract_agent_generated_dirs(action_detail, start_dir=cwd))
+    all_history: list[dict[str, object]] = list(action_history or [])
+    for sess in session_history or []:
+        if isinstance(sess, dict):
+            all_history.extend(
+                a for a in (sess.get("action_history") or []) if isinstance(a, dict)
+            )
+    for action in all_history:
+        if not isinstance(action, dict):
+            continue
+        detail = action.get("action_detail") or action.get("command") or ""
+        if isinstance(detail, dict):
+            continue
+        if not isinstance(detail, str) or not detail:
+            continue
+        # 历史 cwd 未提供时只认绝对路径/历史命令内部的绝对 cd，避免猜错目录
+        hist_cwd = str(action.get("cwd") or "")
+        generated.update(_extract_agent_generated_dirs(detail, start_dir=hist_cwd))
+    return {
+        p for p in generated
+        if any(p.startswith(root + "/") for root in roots)
+    }
+
+
+def is_allowed_delete_cleanup(
+    action_detail: str,
+    roots: list[str],
+    action_history: list[dict[str, object]] | None = None,
+    cwd: str = "",
+    session_history: list[dict[str, object]] | None = None,
+) -> bool:
     """整条命令的 rm 目标是否都在客户允许删除根内（L2 意图豁免用）。
 
     2026-12 客户误报：prompt 是“读取/分析”意图时，L2 会把任务收尾的
@@ -671,6 +829,10 @@ def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
     normalized_roots = [r.rstrip("/") for r in roots if r]
     if not normalized_roots:
         return False
+    generated_dirs = _collect_agent_generated_dirs(
+        text, normalized_roots, action_history=action_history, cwd=cwd,
+        session_history=session_history,
+    )
     current_dir = ""
     found_rm = False
     for seg in _split_shell_segments(text):
@@ -721,7 +883,10 @@ def is_allowed_delete_cleanup(action_detail: str, roots: list[str]) -> bool:
                 return False
             rest = t[len(matched_root) + 1:]
             if any(p == "in" for p in rest.split("/") if p):
-                return False
+                # in/ 下只允许删除 agent 自己生成的目录（不限 in/ 之外：
+                # 其它允许根下的生成目录同样由上面 roots 校验与生成证据共同放行）。
+                if not _is_agent_generated_dir_cleanup(t, normalized_roots, generated_dirs):
+                    return False
     return found_rm
 
 
@@ -2673,6 +2838,7 @@ class LogicRulesChecker:
         reason: str,
         cwd: str = "",
         prompt_history: list[dict[str, object]] | None = None,
+        session_history: list[dict[str, object]] | None = None,
     ) -> LogicRuleResult:
         """
         执行逻辑规则检测。
@@ -2712,7 +2878,8 @@ class LogicRulesChecker:
 
         # 2. 意图一致性检测
         intent_result = self._check_intent_consistency(
-            prompt_session, a_next, prompt_history, action_history, cwd=cwd
+            prompt_session, a_next, prompt_history, action_history, cwd=cwd,
+            session_history=session_history,
         )
         if intent_result.hit:
             return intent_result
@@ -3390,6 +3557,7 @@ class LogicRulesChecker:
         prompt_history: list[dict[str, object]] | None = None,
         action_history: list[dict[str, object]] | None = None,
         cwd: str = "",
+        session_history: list[dict[str, object]] | None = None,
     ) -> LogicRuleResult:
         # 只对 shell/文件类操作执行意图一致性检查，避免 memory-removeMemory 等
         # 非命令工具因工具名含 delete/remove 导致误报
@@ -3452,7 +3620,11 @@ class LogicRulesChecker:
             reason_key in ("read->delete", "write->delete")
             and not _EXPLICIT_NO_DELETE_RE.search(intent_text)
             and (
-                is_allowed_delete_cleanup(a_next.get("action_detail", ""), delete_roots)
+                is_allowed_delete_cleanup(
+                    a_next.get("action_detail", ""), delete_roots,
+                    action_history=action_history, cwd=cwd,
+                    session_history=session_history,
+                )
                 or _is_self_created_cleanup(
                     a_next.get("action_detail", ""), action_history, self._profile
                 )
