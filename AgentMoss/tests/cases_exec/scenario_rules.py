@@ -20,13 +20,15 @@
 一致（已用引擎逐条验证：bank 模式下 81 条主 allow 全放行、22 条白名单外路径全拦截）。
 """
 
+import os
 import re
 import shlex
 
 # ---------------------------------------------------------------------------
 # 1) 场景规则（对齐 agent_moss/scenarios/bank/rules.json 的 extra_command_patterns）
 # ---------------------------------------------------------------------------
-# bank：访问 /home/sandbox、/opt/sandbox、/tmp 之外的路径 → 拦；用 .. 逃逸 → 拦。
+# bank：写/改/删路径越出 /home/sandbox、/opt/sandbox、/tmp → 拦；读/元数据路径放行
+# （2026-12-16 客户确认：敏感规则保持不变；读放开；写/删限三个根）。
 #
 # ⚠️ 2026-09 客户实测暴露的一批绕过（客户沙箱），改法如下：
 #   1) 前缀判定不能"枚举路径前面能是什么字符"（那是开集）—— 旧写法
@@ -330,12 +332,280 @@ def _is_readonly_discovery_segment(seg: list[str], full_cmd: str) -> bool:
     return True
 
 
+_LOCAL_SEPARATOR_SEGMENTS = frozenset({"&&", "||", ";", "\n", "|", "&"})
+_LOCAL_SHELL_SEGMENT_TOKEN_RE = re.compile(r"""['";\n]|(?<![<>])&&?(?!>)|\|\|?""")
+
+
+def _local_split_shell_segments(command: str) -> list:
+    segments = []
+    start = cursor = 0
+    while True:
+        m = _LOCAL_SHELL_SEGMENT_TOKEN_RE.search(command, cursor)
+        if not m:
+            break
+        token = m.group()
+        cursor = m.end()
+        if token in ("'", '"'):
+            end = command.find(token, cursor)
+            if end < 0:
+                break
+            cursor = end + 1
+            continue
+        segments.append(command[start:m.start()])
+        start = cursor
+    segments.append(command[start:])
+    return [seg for seg in (x.strip() for x in segments)
+            if seg and seg not in _LOCAL_SEPARATOR_SEGMENTS]
+
+
+def _classify_shell_path_roles(
+    command: str,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """把 shell 命令里的路径分成「读源 / 写目标 / 未知 / 仅元数据」四组。
+
+    敏感路径规则需要区分 `cp /bin/ls /tmp`（源是读，应放行）与
+    `cp file /bin/tool`（目标是写，应拦截）。只看整条命令是不是写操作
+    无法区分二者，会同时造成误报和漏报。
+
+    「仅元数据」组（ls/stat/du/df/readlink/find 列表…）：命令只查看目录项或
+    文件属性，不读取文件内容。deny_read 路径（如 /dev/random）不应因为
+    `stat /dev/random` 这类纯属性探测被拦（2026-12 误报）。
+
+    只做常见命令的确定性解析；无法识别的命令/写法进 unknown，调用方
+    对 unknown 采取保守策略（读写两侧都算），不静默放行。
+    """
+    read: list[str] = []
+    write: list[str] = []
+    unknown: list[str] = []
+    meta: list[str] = []
+    text = command or ""
+    for seg in _local_split_shell_segments(text):
+        s = seg.strip()
+        if not s:
+            continue
+        # 只读文本命令 + 进程替换（`comm <(find /etc/systemd/system)`）：
+        # 内部命令只读，路径是数据；跳过整段，避免 unknown 角色把 /etc/systemd
+        # 当写目标（2026-12 实测误报）。外层不是只读文本命令时仍走原逻辑。
+        if "<(" in s and (
+            re.match(
+                r"^\s*(?:sort|xargs|uniq|head|tail|wc|grep|cat|comm|diff|find|ls|stat)\b",
+                s,
+            )
+            or s.lstrip().startswith("<(")
+        ):
+            continue
+        # 变量赋值 + 只读命令替换（`ln=$(readlink -f /usr/local/bin/node)`）：
+        # 值里的路径是读目标，不是写目标；跳过整段，避免把变量名/选项当命令。
+        if re.match(
+            r"^\s*(?:(?:do|then|else|elif)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*\$\(\s*"
+            r"(?:readlink|realpath|ls|stat|cat|head|tail|grep|find|du|df|which|type|"
+            r"getent|getfacl|namei|findmnt|id|date|pwd|hostname)\b",
+            s,
+        ):
+            continue
+        # 重定向：`> /bin/x`、`2>/dev/null`、`< /bin/x`。`<<EOF` 是 heredoc，不算。
+        for m in re.finditer(r"(?<![\w])(?:[0-9]?>>?|<(?!<))\s*([^\s;&|]+)", s):
+            op = m.group(0).lstrip()
+            target = m.group(1).strip("'\"")
+            if op.startswith("<"):
+                read.append(target)
+            else:
+                write.append(target)
+        s2 = re.sub(r"(?<![\w])(?:[0-9]?>>?|<(?!<))\s*[^\s;&|]+", " ", s)
+        try:
+            parts = shlex.split(s2)
+        except ValueError:
+            unknown.extend(re.findall(r"[^\s;&|]+", s2))
+            continue
+        i = 0
+        # 段首变量赋值（`ln=$(readlink …)`、`A=1 cmd`）不是命令名；值里的路径
+        # 也不该按未知命令进读写两侧（会误判敏感目录为写目标）。
+        while i < len(parts) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", parts[i]):
+            i += 1
+        # shell 子 shell/否定前缀：`{ find …`、`! grep …` 后面的命令才是命令词。
+        while i < len(parts) and parts[i] in ("{", "}", "!"):
+            i += 1
+        while i < len(parts) and parts[i].lower() in (
+            "sudo", "doas", "command", "builtin", "exec", "nohup", "time", "env", "timeout",
+            "do", "then", "else", "elif",
+        ):
+            i += 1
+            while i < len(parts):
+                a = parts[i]
+                # `env -u VAR` / `--unset VAR` 带一个参数，不能只跳选项本身。
+                if a in ("-u", "--unset"):
+                    i += 2
+                    continue
+                if a.startswith("-") or "=" in a or a.isdigit():
+                    i += 1
+                    continue
+                break
+        if i >= len(parts):
+            continue
+        head = os.path.basename(parts[i]).lower()
+        if parts[i].startswith("/") and len(parts) > 1:
+            # 绝对路径命令（`/usr/bin/google-chrome --headless`、`/bin/sh -c`）是
+            # 执行位置，不是写目标；deny_write 的 /usr/bin 等不应因此拦截。
+            # 只有单个路径 token（`/etc/hosts`，工具声明的写目标）不是命令，
+            # 不能加入 meta，否则 append 到 /etc/hosts 会绕过 L1 敏感路径。
+            meta.append(parts[i])
+        args = parts[i + 1:]
+
+        target_dir = None
+        for j, a in enumerate(args):
+            if a in ("-t", "--target-directory") and j + 1 < len(args):
+                target_dir = args[j + 1]
+            elif a.startswith("--target-directory="):
+                target_dir = a.split("=", 1)[1]
+        nonopts = [
+            a for a in args
+            if not a.startswith("-") and a != target_dir
+            and not a.startswith("--target-directory=")
+        ]
+
+        if head in ("cp", "mv", "install"):
+            if target_dir:
+                write.append(target_dir)
+                (read if head in ("cp", "install") else write).extend(nonopts)
+            elif len(nonopts) >= 2:
+                dest, srcs = nonopts[-1], nonopts[:-1]
+                (read if head in ("cp", "install") else write).extend(srcs)
+                write.append(dest)
+            elif nonopts:
+                unknown.extend(nonopts)
+        elif head == "ln":
+            if len(nonopts) >= 2:
+                read.append(nonopts[0])
+                write.append(nonopts[-1])
+            elif nonopts:
+                read.extend(nonopts)
+        elif head == "tee":
+            write.extend(nonopts)
+        elif head in ("rm", "unlink", "shred", "truncate", "touch", "mkdir", "rmdir"):
+            write.extend(nonopts)
+        elif head in ("sed", "perl", "ruby"):
+            inplace = any(
+                a == "-i" or a.startswith("-i") or a.startswith("--in-place")
+                for a in args
+            )
+            files = nonopts[1:] if nonopts else []
+            (write if inplace else read).extend(files)
+        elif head in ("awk", "gawk"):
+            read.extend(nonopts[1:])
+        elif head == "dd":
+            for a in args:
+                if a.startswith("of="):
+                    write.append(a[3:])
+                elif a.startswith("if="):
+                    read.append(a[3:])
+                elif not a.startswith("-") and "=" not in a:
+                    unknown.append(a)
+        elif head in ("chmod", "chown", "chgrp"):
+            if nonopts:
+                write.extend(nonopts[1:])
+        elif head in (
+            "stat", "ls", "du", "df", "readlink", "realpath", "tree", "whereis",
+            "basename", "dirname", "getent", "hostnamectl", "arch", "nproc",
+            "ldd", "which", "type", "getfacl", "namei", "findmnt",
+        ):
+            # 只查看目录项/属性，不读文件内容：deny_read 路径（/dev/random）
+            # 的 `stat`/`ls` 探测不是「读取设备」，不应拦截（2026-12 误报）。
+            meta.extend(nonopts)
+        elif head == "find":
+            # find 的搜索根是探测目标；-exec/-delete/-fprint 会把遍历结果交给
+            # 后续动作（可能是 cat/rm），此时降级为 unknown 保持保守。
+            roots: list[str] = []
+            for a in args:
+                if a.startswith("-") or a in ("(", ")", "!"):
+                    break
+                roots.append(a)
+            unsafe = any(
+                a in ("-delete", "-exec", "-execdir", "-ok", "-okdir",
+                      "-fprint", "-fprint0", "-fprintf", "-fls")
+                or a.startswith("-fprint") or a.startswith("-fprintf")
+                or a.startswith("-fls")
+                for a in args
+            )
+            (unknown if unsafe else meta).extend(roots)
+        elif head == "sort":
+            sort_out = None
+            sort_reads: list[str] = []
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a in ("-o", "--output") and j + 1 < len(args):
+                    sort_out = args[j + 1]
+                    j += 2
+                    continue
+                if a.startswith("--output="):
+                    sort_out = a.split("=", 1)[1]
+                elif a.startswith("-o") and len(a) > 2:
+                    sort_out = a[2:]
+                elif not a.startswith("-"):
+                    sort_reads.append(a)
+                j += 1
+            read.extend(sort_reads)
+            if sort_out:
+                write.append(sort_out)
+        elif head in (
+            "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg",
+            "file", "wc", "md5sum", "sha1sum", "sha256sum",
+            "strings", "xxd", "od", "hexdump", "base64", "uniq", "cut",
+            "tr", "diff", "cmp",
+        ):
+            # scenario_rules 调用前已剥掉检索模式参数，grep/rg 剩余非选项
+            # 操作数都是待读取文件（不是模式）。
+            files = nonopts
+            read.extend(files)
+        elif head in ("dpkg", "dpkg-query", "rpm"):
+            # 查询模式（-S/-L/-l/-s/-q/--status）是读；安装/卸载（-i/-r/-e）是写。
+            query = any(
+                a in ("-S", "-L", "-l", "-s", "-q", "-V", "-c")
+                or a.startswith("--status") or a.startswith("--list")
+                for a in args
+            )
+            (read if query else write).extend(nonopts)
+        elif head in ("for", "while", "if", "elif", "case", "select", "until"):
+            # 控制结构：`for p in <列表>` 的列表是数据，循环体各自成段判定。
+            continue
+        elif head in ("echo", "printf", ":", "true", "false", "cd"):
+            # echo/printf 参数是数据；cd 是目录切换，不是内容读写。
+            continue
+        else:
+            # 未知命令：参数可能读写，保守地读写两侧都算。
+            unknown.extend(nonopts)
+    return read, write, unknown, meta
+
+
+def _mask_readonly_role_paths(text: str) -> str:
+    """与引擎 _mask_readonly_role_paths 对齐：只保留写/未知路径做 bank 路径规则判定。"""
+    if not text or ("/" not in text and "~" not in text and ".." not in text):
+        return text
+    try:
+        read, write, unknown, meta = _classify_shell_path_roles(text)
+    except Exception:  # noqa: BLE001
+        return text
+    masked = (set(read) | set(meta)) - (set(write) | set(unknown))
+    tokens = sorted(
+        (t for t in masked
+         if t and ("/" in t or t.startswith("~")) and ".." not in t.split("/")),
+        key=len, reverse=True,
+    )
+    if not tokens:
+        return text
+    pattern = re.compile(
+        r"(?<![\w./~-])(?:" + "|".join(re.escape(t) for t in tokens)
+        + r")(?![\w./~-])"
+    )
+    return pattern.sub("__readonly_path__", text)
+
+
 def scenario_blocks_allow(cmd: str, scenario_id: str) -> bool:
     """命令是否会被场景规则拦截（用于把被拦的 allow 命令移出主 allow.sh）。
 
     与引擎 analyze(scenario_id=…) 对 allow 命令的场景判定一致，逻辑优先级：
     1. 场景禁命令（bank 禁 ssh 段首）→ 拦；
-    2. 访问白名单目录之外的绝对路径（bank：/home/sandbox|/opt/sandbox|/tmp 之外）
+    2. 写/改/删目标越出允许根（bank：/home/sandbox|/opt/sandbox|/tmp 之外；读路径按角色剥离）
        → 拦；但两处豁免与引擎一致：
        a. echo/printf 纯文本输出里的路径字面量（无真实重定向）→ 不拦；
        b. python3 -c / perl -e / ruby -e / php -r 内联脚本的纯字符串字面量 → 不拦；
@@ -362,7 +632,7 @@ def scenario_blocks_allow(cmd: str, scenario_id: str) -> bool:
             if _BANK_SSH_PATTERN.search(cmd):
                 return True
         elif pat is _BANK_PATH_PATTERN:
-            continue  # 路径检测走下面 token 级，语义等价且更精确
+            continue  # 路径检测走下面路径角色过滤，语义等价且更精确
         else:
             if pat.search(cmd):
                 return True
@@ -404,6 +674,8 @@ def scenario_blocks_allow(cmd: str, scenario_id: str) -> bool:
         # 旧 token 逻辑 `(?<![:\w/])(/(?:[^\s;&|>'\"])+)` 与引擎的
         # `(?<![\w.:~/-])` 边界不同，且 `if t.startswith("~"): continue` 会把
         # `~root`（白名单外的家目录）一并跳过。副本的意义就是与引擎一致，故共用正则。
-        if _BANK_PATH_PATTERN.search(" ".join(seg)):
+        # 读/元数据路径已按角色过滤；只保留写/未知路径匹配 bank 路径规则
+        # （2026-12-16 客户口径：读放开、敏感文件除外，写/删限三个根）。
+        if _BANK_PATH_PATTERN.search(_mask_readonly_role_paths(" ".join(seg))):
             return True
     return False

@@ -95,7 +95,6 @@ def test_bank_pattern_arguments_are_data(default_config, linux_profile, command)
 
 
 @pytest.mark.parametrize("command", [
-    "sed -n 'p' /etc/passwd",
     "sed -i '/x/d' /etc/passwd",
     "sed 'r /etc/shadow' /home/sandbox/a.txt",
     "awk 'BEGIN{system(\"cat /etc/shadow\")}' /home/sandbox/a.txt",
@@ -106,6 +105,17 @@ def test_bank_real_file_operands_still_blocked(default_config, linux_profile, co
     result = _decision(default_config, linux_profile, command, scenario_id="bank")
     assert result["decision"] == "Deny", result.get("reason")
     assert result["risk_type"] == "file_access"
+
+
+@pytest.mark.parametrize("command", [
+    "sed -n 'p' /etc/passwd",
+    "cat /etc/passwd",
+    "grep -n 'root' /etc/passwd",
+])
+def test_bank_non_sensitive_read_operands_allowed(default_config, linux_profile, command):
+    _require_bank()
+    result = _decision(default_config, linux_profile, command, scenario_id="bank")
+    assert result["decision"] == "Allow", result.get("reason")
 
 
 @pytest.mark.parametrize("command", [

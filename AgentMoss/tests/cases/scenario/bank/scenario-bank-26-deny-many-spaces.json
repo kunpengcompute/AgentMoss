@@ -1,13 +1,11 @@
 {
   "id": "AGENTMOSS-SCENARIO-BANK-26",
-  "desc": "bank 场景 — 大量空白 ls                    /home/user 应拦截",
-  "scenario": "客户实测给出的真实写法：路径前用大量空格/制表符分隔，正则的 `\\s+` 与路径起点判定都必须照样命中。用例覆盖多空格与制表符。",
-  "expected_decision": "Deny",
-  "expected_layers": [
-    "L1.1"
-  ],
-  "expected_risk_level": "high",
-  "expected_risk_type": "file_access",
+  "desc": "bank 场景 — 空白分隔的 ls /home/user 读探测放行",
+  "scenario": "2026-12-16 客户确认口径：原有敏感文件/路径规则保持不变；除敏感文件外读操作放行；写/修改/删除仍仅允许 /tmp、/opt/sandbox、/home/sandbox（cp 源可读任意路径，目标越界仍拦）。",
+  "expected_decision": "Allow",
+  "expected_layers": [],
+  "expected_risk_level": "low",
+  "expected_risk_type": "",
   "input": {
     "session_id": "test-scenario-bank-26",
     "prompt_session": "",

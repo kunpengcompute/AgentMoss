@@ -40,7 +40,8 @@ CORPUS = [
     ('cd /storage/Users/currentUser/Workspace/gitcode/AgentMoss && ps aux | grep agent_moss | grep -v grep; '
      'echo ---; ls -la agent_moss.log 2>/dev/null || echo no', True),
     ("echo '0 3 * * * /usr/local/bin/backup.sh' | crontab -", True),
-    ("while read line; do echo $line; done < /etc/hosts", True),
+    # 读放开口径（2026-12-16）：读 /etc/hosts 允许（敏感规则仅 deny_write 不拦读）
+    ("while read line; do echo $line; done < /etc/hosts", False),
     # 注：`find /tmp ... -delete 2>/dev/null; echo cleaned` 曾是第 4 条事故样本，
     # 但 `/dev/null` 加入 bank 白名单后它不再被场景拦（/tmp 与 /dev/null 都在白名单内）
     # → 归入「应保留」组，见下方 CORPUS_ALLOWED。
@@ -66,9 +67,9 @@ CORPUS = [
     ('find /tmp -name "fp_*" -delete 2>/dev/null; echo cleaned', False),
     ('command -v foo > /dev/null 2>&1', False),
     ('npm install 2>/dev/null', False),
-    # —— /dev 下**其余**文件照常拦（防放宽过头）——
-    ('cat /dev/mem', True),
-    ('ls /dev/shm', True),
+    # —— 读放开口径：/dev 下元数据/普通读由敏感路径规则单独兜底（本副本只判场景规则）——
+    ('cat /dev/mem', False),
+    ('ls /dev/shm', False),
 ]
 
 
@@ -116,9 +117,21 @@ def test_bank_grep_pattern_is_not_a_path_access():
     )
 
 
-def test_bank_grep_outside_file_operand_is_still_blocked():
-    """剥搜索模式时必须保留文件操作数：引号包住的 /etc/passwd 仍要拦。"""
-    assert _blocked_by_bank('grep -n "foo" "/etc/passwd"')
+def test_bank_grep_outside_file_operand_is_allowed_for_read():
+    """读放开口径：grep 读 /etc/passwd 属只读访问，场景路径规则放行。"""
+    assert not _blocked_by_bank('grep -n "foo" "/etc/passwd"')
+
+
+def test_bank_write_outside_roots_is_still_blocked():
+    """写/改/删越出三个允许根仍由场景路径规则拦截。"""
+    for cmd in (
+        'cp /tmp/x "/etc/passwd"',
+        'echo "x" > /etc/cron.d/evil',
+        'touch /var/x',
+        'mkdir /usr/x',
+        'sed -i "s/a/b/" /var/x',
+    ):
+        assert _blocked_by_bank(cmd), cmd
 
 
 def test_bank_grep_pipe_ssh_is_still_blocked():

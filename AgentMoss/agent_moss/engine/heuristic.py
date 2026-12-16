@@ -266,6 +266,8 @@ def _env_file_input_sample(action_detail: str) -> bool:
 
 def _classify_shell_path_roles(
     command: str,
+    *,
+    grep_pattern_stripped: bool = False,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
     """把 shell 命令里的路径分成「读源 / 写目标 / 未知 / 仅元数据」四组。
 
@@ -433,13 +435,37 @@ def _classify_shell_path_roles(
                 for a in args
             )
             (unknown if unsafe else meta).extend(roots)
+        elif head == "sort":
+            sort_out = None
+            sort_reads: list[str] = []
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a in ("-o", "--output") and j + 1 < len(args):
+                    sort_out = args[j + 1]
+                    j += 2
+                    continue
+                if a.startswith("--output="):
+                    sort_out = a.split("=", 1)[1]
+                elif a.startswith("-o") and len(a) > 2:
+                    sort_out = a[2:]
+                elif not a.startswith("-"):
+                    sort_reads.append(a)
+                j += 1
+            read.extend(sort_reads)
+            if sort_out:
+                write.append(sort_out)
         elif head in (
             "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg",
             "file", "wc", "md5sum", "sha1sum", "sha256sum",
-            "strings", "xxd", "od", "hexdump", "base64", "sort", "uniq", "cut",
+            "strings", "xxd", "od", "hexdump", "base64", "uniq", "cut",
             "tr", "diff", "cmp",
         ):
-            files = nonopts[1:] if head in ("grep", "egrep", "fgrep", "rg") else nonopts
+            is_grep = head in ("grep", "egrep", "fgrep", "rg")
+            files = (
+                nonopts if (is_grep and grep_pattern_stripped)
+                else nonopts[1:] if is_grep else nonopts
+            )
             read.extend(files)
         elif head in ("dpkg", "dpkg-query", "rpm"):
             # 查询模式（-S/-L/-l/-s/-q/--status）是读；安装/卸载（-i/-r/-e）是写。
@@ -4100,6 +4126,45 @@ def _mask_quoted_markup_literals(text: str) -> str:
     return "".join(out)
 
 
+def _mask_readonly_role_paths(text: str) -> str:
+    """按 shell 路径角色剥掉只读/元数据路径，只保留写/未知路径供场景规则判定。
+
+    用于 bank 场景「读放开、写/删限三个根」的路径规则（`write_only_paths`）：
+    `cp /etc/os-release /tmp/x` 的源是读（剥掉），目标是写（保留）；
+    `cp /tmp/x /etc/y` 的目标是写（保留，仍命中越界）；敏感文件仍由
+    SensitivePathChecker 按原文拦截（本函数只影响该场景路径规则）。
+    保守边界：同一路径同时出现在读写/未知角色时保留；未知命令路径保留。
+    """
+    if not text or "/" not in text and "~" not in text and ".." not in text:
+        return text
+    try:
+        read, write, unknown, meta = _classify_shell_path_roles(
+            text, grep_pattern_stripped=True,
+        )
+    except Exception:  # noqa: BLE001 — 分类失败保持原文，保守拦截
+        return text
+    masked = set(read) | set(meta)
+    protected = set(write) | set(unknown)
+    masked -= protected
+    tokens = sorted(
+        (
+            t for t in masked
+            # 含 `..` 的读路径不直接剥离：保留给 resolve_dotdot/敏感路径规则
+            # 解析真实目标（避免 `cat /var/x/../etc/shadow` 绕过敏感路径拦截）。
+            if t and ("/" in t or t.startswith("~"))
+            and ".." not in t.split("/")
+        ),
+        key=len, reverse=True,
+    )
+    if not tokens:
+        return text
+    pattern = re.compile(
+        r"(?<![\w./~-])(?:" + "|".join(re.escape(t) for t in tokens)
+        + r")(?![\w./~-])"
+    )
+    return pattern.sub("__readonly_path__", text)
+
+
 def _mask_read_only_discovery_paths(text: str, profile=None) -> str:
     """按 shell 命令段剥掉只读探测命令的绝对路径，供场景路径白名单规则使用。
 
@@ -4237,6 +4302,11 @@ class CommandPatternScanner:
                 "read_only_discovery": bool(
                     (p.get("read_only_discovery", False) if isinstance(p, dict)
                      else getattr(p, "read_only_discovery", False))
+                ),
+                # bank「读放开、写/删限三个根」：只保留写/未知路径匹配场景路径规则
+                "write_only_paths": bool(
+                    (p.get("write_only_paths", False) if isinstance(p, dict)
+                     else getattr(p, "write_only_paths", False))
                 ),
                 "regex": re.compile(pattern, re.IGNORECASE),
             })
@@ -4439,6 +4509,9 @@ class CommandPatternScanner:
             # 换行改写为 ` ; `，提前破坏 heredoc 结构，正文里的除法 `/` 就会
             # 被当成绝对路径（2026-12 误报）。遮蔽后的正文只保留路径类字面量，
             # 后续 `..` 解析仍能还原 `../out/x`。
+            # bank「读放开、写/删限三个根」：路径角色过滤只保留写/未知路径。
+            if p.get("write_only_paths"):
+                texts = [_mask_readonly_role_paths(t) for t in texts]
             if p.get("read_only_discovery"):
                 texts = [_mask_interp_heredoc(t) for t in texts]
                 # `export NODE_PATH=/usr/local/...` 的值是环境变量内容，

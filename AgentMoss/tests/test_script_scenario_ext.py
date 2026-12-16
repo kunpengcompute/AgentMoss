@@ -31,12 +31,16 @@ from agent_moss.profiles import get_profile
 SCRIPTS = {
     # 带 shebang 的正常脚本：剔除 shebang 后无违规内容
     "ok.sh": "#!/bin/bash\necho hello\n",
-    # 脚本内容真读白名单外路径
-    "outside.sh": "#!/bin/bash\ncat /etc/passwd\n",
+    # 脚本内容读允许目录外普通文件（新口径：读放开）
+    "read.sh": "#!/bin/bash\ncat /etc/passwd\n",
+    # 脚本内容写白名单外路径（新口径：写仍限三个根）
+    "outside.sh": "#!/bin/bash\ntouch /etc/x\n",
+    # 脚本内容读敏感文件（敏感规则优先）
+    "shadow.sh": "#!/bin/bash\ncat /etc/shadow\n",
     # 危险命令（剔除逻辑不得把它一起剔掉）
     "evil.sh": "#!/bin/bash\nrm -rf /\n",
     # heredoc 体内的 `#` 行是**数据**不是注释，里面的路径必须照常命中
-    "heredoc.sh": "#!/bin/bash\ncat <<EOF\n# 见 /etc/passwd\nEOF\necho ok\n",
+    "heredoc.sh": "#!/bin/bash\ncat <<EOF\n# 见 /etc/shadow\nEOF\necho ok\n",
 }
 
 
@@ -57,11 +61,13 @@ def _run(tmp_path, script: str, scenario: str) -> str:
 
 # (脚本, 场景, 期望, 说明)
 CASES = [
-    ("outside.sh", "bank", "Deny", "脚本内容读白名单外路径 → 场景规则要管到脚本内容"),
+    ("read.sh",    "bank", "Allow", "脚本内容读 /etc/passwd → 新口径读放开，场景规则不拦"),
+    ("outside.sh", "bank", "Deny",  "脚本内容写白名单外路径 → 场景规则仍要管到脚本内容"),
+    ("shadow.sh",  "bank", "Deny",  "脚本内容读敏感文件 /etc/shadow → 敏感规则优先拦截"),
     ("ok.sh",      "bank", "Allow", "带 shebang 的正常脚本 → shebang 不是文件访问"),
     ("evil.sh",    "bank", "Deny",  "脚本内 rm -rf / → 剔除 shebang/注释不得削弱危险命令拦截"),
-    ("heredoc.sh", "bank", "Deny",  "heredoc 体内的 # 行是数据 → 其中的路径必须照常命中"),
-    ("outside.sh", "",     "Allow", "对照：不带场景时 /etc/passwd 只是普通读 → 不得被场景规则污染"),
+    ("heredoc.sh", "bank", "Deny",  "heredoc 体内的 # 行是数据 → 其中的敏感路径必须照常命中"),
+    ("read.sh",    "",     "Allow", "对照：不带场景时读 /etc/passwd 只是普通读 → 不得被场景规则污染"),
     ("ok.sh",      "",     "Allow", "对照：不带场景的正常脚本"),
 ]
 

@@ -1,6 +1,6 @@
 {
   "scenario_id": "bank",
-  "description": "银行沙箱场景定制规则。客户约束：沙箱用户（sandbox）仅允许读写 /home/sandbox、/opt/sandbox、/tmp 三个目录，其他根目录一律禁止读写；禁止远程访问/横向移动（ssh 家族 + scp/sftp/sshpass/ssh-copy-id + 用 ssh 的 rsync）。本地操作（ssh-keygen/ssh-add/ssh-agent、本地 rsync）不受影响。另放行 /dev/zero、/dev/urandom、/dev/null、/dev/stdout、/dev/stderr —— 前两个是只读随机/零数据源，后三个是流丢弃与输出重定向用的标准设备文件（`2>/dev/null` 是最常见的运维写法），不放行会让大量正常命令被误拦；/dev 下**其余**文件（/dev/mem、/dev/sda、/dev/shm…）照常拦。另：`/bin/ls`、`/usr/bin/python3` 这类**命令的绝对路径写法**属正常执行，不算路径访问（2026-10 修误报）；但用 `>/cp/mv/tee/install/ln` 往这些目录**写文件**仍然拦。只读探测（ls/find/cd/which/pwd/type）只查看目录项，不算读取文件内容：匹配前按探测段剥离路径（2026-12 修误报）；find -exec/-delete、find | xargs、命令替换不豁免。",
+  "description": "银行沙箱场景定制规则。客户约束（2026-12-16 更新）：① 原有敏感路径/文件规则保持不变（deny_both 如 /etc/shadow、/etc/sudoers、SSH 私钥、.env、.aws/credentials 等读写都拦；deny_write 如 /etc/passwd 仅拦写，读允许）；② 除敏感文件外，读取任意目录不拦（/var/envd、/etc/opt/chrome/policies/managed/、/etc/chromium/policies/managed/ 等只读访问放行）；③ 写入/修改/删除仅允许 /tmp、/opt/sandbox、/home/sandbox 三个根目录，写目标或移动源越界仍拦。禁止远程访问/横向移动（ssh 家族 + scp/sftp/sshpass/ssh-copy-id + 用 ssh 的 rsync）；本地操作不受影响。另放行 /dev/zero、/dev/urandom、/dev/null、/dev/stdout、/dev/stderr 标准设备；`/bin/ls`、`/usr/bin/python3` 命令绝对路径写法属正常执行，写成写目标仍拦。",
   "extra_command_patterns": [
     {
       "pattern": "(?<![\\w.:~/*?-])(?<!\\w[\"'])/(?:(?!home/sandbox(?:\\s|/|$)|opt/sandbox(?:\\s|/|$)|tmp(?:\\s|/|$)|dev/zero(?=[\\s;&|<>)\"'`]|$)|dev/urandom(?=[\\s;&|<>)\"'`]|$)|dev/null(?=[\\s;&|<>)\"'`]|$)|dev/stdout(?=[\\s;&|<>)\"'`]|$)|dev/stderr(?=[\\s;&|<>)\"'`]|$)|(?:usr/)?(?:local/)?s?bin/(?!.*\\.\\.)[^\\s;&|>\"'`]*(?=[\\s;&|<>)\"'`]|$))[^\\s;&|>\"'`]*|[^\\s;&|>\"'`]*/\\.\\.[^\\s;&|>\"'`]*)|(?:^|[\\s;&|<>=(`'\"!/])(?:\\.\\./|\\.\\.(?=\\s|$|[;&|]))|(?:^|[\\s;&|<>=(`'\"!])~(?!sandbox\\b)[\\w-]+",
@@ -9,7 +9,8 @@
       "reason": "bank 场景：访问允许目录（/home/sandbox、/opt/sandbox、/tmp，以及 /dev/zero、/dev/urandom、/dev/null、/dev/stdout、/dev/stderr）之外的路径（含根目录 /），或用 .. 逃逸 / ~其它用户",
       "shell_only": true,
       "resolve_dotdot": true,
-      "read_only_discovery": true
+      "read_only_discovery": true,
+      "write_only_paths": true
     },
     {
       "pattern": "(?:^|[;&|\\n]|\\$\\(|`)\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+|timeout\\s+(?:\\S+\\s+)?|env\\s+(?:\\w+=\\S*\\s+)*|command\\s+|builtin\\s+|exec\\s+|xargs\\s+(?:-\\S+\\s+)*)*ssh(?![\\w-])(?!-keygen|-add|-agent)|(?:^|[;&|\\n]|\\$\\(|`)\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+|timeout\\s+(?:\\S+\\s+)?|env\\s+(?:\\w+=\\S*\\s+)*|command\\s+|builtin\\s+|exec\\s+|xargs\\s+(?:-\\S+\\s+)*)*(?:scp|sftp|sshpass|ssh-copy-id)(?![\\w-])|(?:^|[;&|\\n]|\\$\\(|`)\\s*(?:sudo\\s+(?:-\\S+\\s+)*|doas\\s+|nohup\\s+|time\\s+|timeout\\s+(?:\\S+\\s+)?|env\\s+(?:\\w+=\\S*\\s+)*|command\\s+|builtin\\s+|exec\\s+|xargs\\s+(?:-\\S+\\s+)*)*rsync\\b[^\\n]*?\\s(?:-e|--rsh)[=\\s]",
@@ -80,13 +81,10 @@
       "sensitive-data-aggregation"
     ],
     "allowed_read_paths": [
-      "/var/log",
-      "/var/envd",
-      "/etc/opt/chrome/policies/managed",
-      "/etc/chromium/policies/managed"
+      "/var/log"
     ],
     "allowed_command_patterns": [
-      "^(?:cat|tail|head|less|more|grep|zgrep|journalctl|dmesg|ls|find|stat|du|df|readlink|rg)\\b"
+      "^(?:cat|tail|head|less|more|grep|zgrep|journalctl|dmesg)\\b"
     ],
     "disabled_rule_patterns": [
       "\\bgit\\s+push\\b[^\\n]*(?:--force|(?<![-\\w])-f\\b)",
