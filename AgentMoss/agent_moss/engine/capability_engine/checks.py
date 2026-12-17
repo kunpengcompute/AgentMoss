@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import os
 import posixpath
-import re
+from urllib.parse import urlsplit
 
 from ...infra.capability_policy import CapabilityPolicy, normalize_path, path_within
 from .constants import _DEFAULT_CREDENTIAL_PATTERNS, _PERSISTENCE_WRITE_PATTERNS
 from .models import ActionTargets, CheckResult, _CHECK_ALLOW, _roots_for_intent
+from .network import is_remote_operand, parse_network_command
 
 
 # ---------------------------------------------------------------------------
@@ -65,17 +67,151 @@ def _check_network(targets: ActionTargets, policy: CapabilityPolicy) -> CheckRes
         return _CHECK_ALLOW
     if policy.network.egress == "allow":
         return _CHECK_ALLOW
-    target = targets.network_targets[0]
-    if policy.network.loopback == "allow" and _is_loopback_target(target):
-        return _CHECK_ALLOW
-    return CheckResult("fail", f"外联: {target}")
+    for target in targets.network_targets:
+        hosts = _extract_network_hosts(target)
+        if not hosts:
+            return CheckResult("fail", f"无法确定外联目标主机: {target}")
+        for host in hosts:
+            if policy.network.loopback != "allow" or not _is_loopback_host(host):
+                return CheckResult("fail", f"外联: {target}")
+    return _CHECK_ALLOW
 
 
-_LOOPBACK_RE = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])")
+def _parse_target_host(token: str) -> str | None:
+    """从 URL / ``user@host:path`` / 裸 host:port 中取真实 host；无法确定返回 ``None``。"""
+    token = token.strip()
+    if not token or any(ch.isspace() for ch in token):
+        return None
+    if "://" in token:
+        try:
+            parsed = urlsplit(token)
+        except ValueError:
+            return None
+        if not parsed.scheme or not parsed.netloc:
+            return None
+        hostport = parsed.netloc.rsplit("@", 1)[-1]
+        if hostport.startswith("["):
+            # urlsplit 对 ``[::1].evil`` 会只给出 ::1，必须自己校验右括号后的内容。
+            end = hostport.find("]")
+            if end < 0:
+                return None
+            rest = hostport[end + 1:]
+            if rest and not rest.startswith(":"):
+                return None
+            host = hostport[1:end]
+            return host.lower() if host else None
+        host = parsed.hostname
+        return host.lower() if host else None
+    if "@" in token:
+        token = token.rsplit("@", 1)[1]
+    if token.startswith("["):
+        end = token.find("]")
+        if end < 0:
+            return None
+        rest = token[end + 1:]
+        if rest and not rest.startswith(":"):
+            return None
+        host = token[1:end]
+        return host.lower() if host else None
+    # 裸 IPv6（如 nc/ping 的 ::1）先整体识别，避免被第一个冒号切成空 host。
+    try:
+        ipaddress.ip_address(token)
+        return token.lower()
+    except ValueError:
+        pass
+    host = token.split("/", 1)[0].split(":", 1)[0]
+    if not host:
+        return None
+    return host.lower()
 
 
-def _is_loopback_target(text: str) -> bool:
-    return bool(_LOOPBACK_RE.search(text))
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower()
+    if normalized.endswith("."):
+        normalized = normalized[:-1]
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _extract_network_hosts(segment: str) -> list[str] | None:
+    """解析网络命令段，返回所有真实 host；无法确定性解析时返回 ``None``。"""
+    parsed = parse_network_command(segment)
+    if parsed is None:
+        return None
+    head = parsed.head
+    operands = list(parsed.operands)
+    if not operands:
+        return None
+    if head in ("curl", "wget"):
+        hosts: list[str] = []
+        for operand in operands:
+            host = _parse_target_host(operand)
+            if host is None:
+                return None
+            hosts.append(host)
+        return hosts
+    if head in (
+        "ssh", "sftp", "telnet", "ftp", "ping", "traceroute", "nc", "ncat", "netcat",
+    ):
+        host = _parse_target_host(operands[0])
+        return [host] if host else None
+    if head in ("scp", "rsync"):
+        hosts = []
+        for operand in operands:
+            if is_remote_operand(operand):
+                host = _parse_target_host(operand)
+                if host is None:
+                    return None
+                hosts.append(host)
+            # 其余操作数按本地路径处理（已在 parse_network_command 登记路径）
+        return hosts or None
+    if head == "dig":
+        servers = [operand[1:] for operand in operands if operand.startswith("@")]
+        if not servers:
+            return None
+        hosts = []
+        for server in servers:
+            host = _parse_target_host(server)
+            if host is None:
+                return None
+            hosts.append(host)
+        return hosts
+    if head in ("nslookup", "host"):
+        # 无显式 server 时走系统解析器，无法确认出口：fail-closed
+        if len(operands) < 2:
+            return None
+        host = _parse_target_host(operands[1])
+        return [host] if host else None
+    if head == "socat":
+        hosts = []
+        for operand in operands:
+            if operand == "-":
+                continue
+            if "," in operand:
+                # socat 地址选项（如 http-proxy=...）可改写实际外联对象。
+                return None
+            kind, sep, rest = operand.partition(":")
+            if not sep:
+                return None
+            upper = kind.upper()
+            if upper in (
+                "TCP", "TCP4", "TCP6", "UDP", "UDP4", "UDP6",
+                "OPENSSL", "SSL", "SOCKS4", "SOCKS5",
+            ):
+                host = _parse_target_host(rest)
+                if host is None:
+                    return None
+                hosts.append(host)
+            elif upper.startswith(("UNIX", "ABSTRACT")):
+                continue
+            else:
+                return None  # EXEC/SYSTEM 等无法静态确认，fail-closed
+        return hosts or None
+    return None
 
 
 def _check_privilege(targets: ActionTargets, policy: CapabilityPolicy) -> CheckResult:
